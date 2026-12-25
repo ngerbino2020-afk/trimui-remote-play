@@ -1,0 +1,20 @@
+Remote Play for TrimUI Smart Pro TG5040    |    preview 0.1
+
+Independent, unofficial client. Steam and Steam Link are trademarks of Valve.
+Requires a stock SDL2 runtime. No Valve software is distributed here.
+
+OpenH264 Video Codec provided by Cisco Systems, Inc.
+Version 2.7.0. See OpenH264.txt. Enable or disable in Settings.
+https://github.com/cisco/openh264/releases/tag/v2.7.0
+Opus 1.3.1-3 for arm64 from Debian bookworm. See Opus.txt.
+https://packages.debian.org/bookworm/libopus0
+
+Certificate roots from curl's Mozilla CA extract, December 3, 2026.
+https://curl.se/docs/caextract.html
+Mozilla source data is available under MPL 2.0 at
+https://www.mozilla.org/MPL/2.0/
+https://github.com/mozilla-firefox/firefox/blob/release/security/nss/lib/ckfw/builtins/certdata.txt
+
+Go and Go fonts, github.com/coder/websocket, github.com/ebitengine/purego,
+golang.org/x/image, golang.org/x/text, google.golang.org/protobuf.
+See GoModules.txt for versions and other files here for notices.

@@ -1,0 +1,7 @@
+{
+  "label": "Remote Play",
+  "icon": "icon.png",
+  "icontop": "icon.png",
+  "launch": "launch.sh",
+  "description": "Stream games from your PC with Steam Remote Play"
+}
