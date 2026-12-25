@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"time"
 )
@@ -194,6 +195,7 @@ func (f *fragments) accept(p packet, emit func([]byte)) {
 type outstanding struct {
 	q           packet
 	sent        time.Time
+	hidKind     int
 	activeInput bool
 	generation  uint64
 }
@@ -209,6 +211,7 @@ type link struct {
 		next uint16
 	}
 	pending                  map[uint16]outstanding
+	acks, nacks, bareAcks    uint32
 	last, sentInput, refresh time.Time
 	user                     uint64
 	settings                 profile
@@ -242,6 +245,17 @@ func (l *link) command(k byte, m message) {
 	l.pending[id] = outstanding{q: q, sent: time.Now()}
 	l.send(q)
 }
+
+// A specific reply can prove delivery when the separate transport ACK
+// was lost. Do not infer delivery of other packets from sequence order.
+func (l *link) confirmed(kind byte, hidKind int) {
+	for id, p := range l.pending {
+		if len(p.q.body) > 0 && p.q.body[0] == kind && p.hidKind == hidKind {
+			delete(l.pending, id)
+		}
+	}
+}
+
 func (l *link) ping(b []byte) {
 	if len(b) < 5 || b[0] != 1 {
 		return
@@ -297,12 +311,18 @@ func (l *link) receive(q packet) {
 		return
 	}
 	if q.kind == ack || q.kind == nack {
-		if item, ok := l.pending[q.id]; c == 1 && ok {
+		if item, ok := l.pending[q.id]; c == 1 && ok && q.fragments == item.q.fragments {
 			if q.kind == ack {
+				l.acks++
 				delete(l.pending, q.id)
 			} else {
-				item.sent = time.Time{}
-				l.pending[q.id] = item
+				l.nacks++
+				// Only expedite the first retry. A burst of duplicate NACKs
+				// must not consume the whole budget in a single network tick.
+				if item.q.attempt == 0 {
+					item.sent = time.Time{}
+					l.pending[q.id] = item
+				}
 			}
 		}
 		return
@@ -344,11 +364,44 @@ func (l *link) receive(q packet) {
 		l.channel[c].fragments.accept(q, deliver)
 	}
 }
+func (l *link) datagram(b []byte) {
+	if q, ok := decodePacket(b); ok {
+		l.receive(q)
+	} else if len(b) >= 13 && len(b) <= 17 && b[0] == ack && b[2] == l.remote && b[3] == l.local && b[4] == 1 && l.phase != 0 {
+		// Count, but never accept, checksum-free ACKs for this connection.
+		l.bareAcks++
+	}
+}
+
 func (l *link) maintain(now time.Time) {
 	for id, p := range l.pending {
-		if now.Sub(p.sent) >= 40*time.Millisecond {
+		// Keep the original short retry window for button/axis reports.
+		// Space other retries out to 40, 80, then 160 ms on a busy link.
+		delay := 40 * time.Millisecond
+		if p.hidKind != 3 && !p.activeInput {
+			delay <<= min(p.q.attempt, 2)
+		}
+		if now.Sub(p.sent) >= delay {
 			if p.q.attempt >= 20 {
-				l.err = errors.New("PC did not acknowledge control messages")
+				stage := "Setup"
+				if len(p.q.body) > 0 {
+					switch p.q.body[0] {
+					case 9:
+						// A redundant heartbeat is not an input receipt. It may
+						// expire only while a new picture is actually on screen.
+						if l.phase == 4 && l.io.freshPicture(now) {
+							delete(l.pending, id)
+							continue
+						}
+						stage = "Keepalive"
+					case 106:
+						stage = "Controller"
+						if p.hidKind != 3 {
+							stage = "Gamepad setup"
+						}
+					}
+				}
+				l.err = fmt.Errorf("%s timeout (ACK %d, NACK %d, bare %d)", stage, l.acks, l.nacks, l.bareAcks)
 				return
 			}
 			if p.activeInput {
@@ -442,9 +495,7 @@ func stream(ctx context.Context, network network, g grant, user uint64, p profil
 				}
 				return noNetwork
 			}
-			if q, ok := decodePacket(buf[:n]); ok {
-				l.receive(q)
-			}
+			l.datagram(buf[:n])
 			if l.err != nil {
 				break
 			}

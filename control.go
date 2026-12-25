@@ -29,7 +29,14 @@ func encodePad(p pad, v byte) (b [48]byte) {
 	b[27] = v
 	return
 }
-func (l *link) hidMessage(k int, m message) { l.command(106, message{}.b(1, message{}.b(k, m))) }
+func (l *link) hidMessage(k int, m message) {
+	id := l.channel[1].next
+	l.command(106, message{}.b(1, message{}.b(k, m)))
+	if item, ok := l.pending[id]; ok {
+		item.hidKind = k
+		l.pending[id] = item
+	}
+}
 func (l *link) report(force bool) {
 	h := &l.hid
 	if !h.enabled || !h.started || !h.opened {
@@ -76,6 +83,7 @@ func (l *link) handlePad(m fields) {
 		case 2:
 			h.opened = string(parse(p.bytes(1)).bytes(2)) == "sdl://0"
 			if h.opened {
+				l.confirmed(106, 1) // Host recognized the advertised device.
 				h.previous = [48]byte{}
 				respond(1, nil)
 			} else {
@@ -153,11 +161,7 @@ func (l *link) control(buf []byte) {
 	k := buf[0]
 	body := buf[1:]
 	if k == 7 && l.phase == 1 {
-		for id, x := range l.pending {
-			if x.q.body[0] == 6 {
-				delete(l.pending, id)
-			}
-		}
+		l.confirmed(6, 0)
 		a := message{}.b(1, sessionProof(l.auth.key)).n(2, 1)
 		if l.user != 0 {
 			a = a.n(3, l.user)
@@ -172,6 +176,7 @@ func (l *link) control(buf []byte) {
 			l.err = errors.New("PC rejected authentication")
 			return
 		}
+		l.confirmed(1, 0)
 		l.phase = 3
 		return
 	}
@@ -196,6 +201,7 @@ func (l *link) control(buf []byte) {
 			return
 		}
 		l.hid.announced = l.hid.announced && agreed.number(5, 0) != 0
+		l.confirmed(4, 0)
 		l.command(5, nil)
 		l.phase = 4
 		if l.hid.announced {
@@ -209,6 +215,7 @@ func (l *link) control(buf []byte) {
 			l.err = errors.New("Unsupported audio format")
 			return
 		}
+		l.confirmed(5, 0)
 		l.resetChannel(l.audioChan)
 		l.audioChan = byte(ch)
 	case 51:
@@ -220,6 +227,7 @@ func (l *link) control(buf []byte) {
 			l.err = errors.New("Unsupported video format")
 			return
 		}
+		l.confirmed(5, 0)
 		l.resetChannel(l.videoChan)
 		l.videoChan = byte(ch)
 		l.pictures = assembler{}

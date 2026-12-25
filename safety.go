@@ -102,6 +102,12 @@ func (p *pipeline) sample(v pad, now time.Time) bool {
 	}
 	return true
 }
+func (p *pipeline) freshPicture(now time.Time) bool {
+	g := &p.guard
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return p.activeLocked(now)
+}
 func (p *pipeline) controls(now time.Time) (pad, bool) {
 	g := &p.guard
 	g.mu.Lock()

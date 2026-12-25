@@ -1,4 +1,4 @@
-Remote Play for TrimUI Smart Pro TG5040    |    preview 0.2
+Remote Play for TrimUI Smart Pro TG5040    |    preview 0.2.1
 
 Independent, unofficial client. Steam and Steam Link are trademarks of Valve.
 Requires a stock SDL2 runtime. No Valve software is distributed here.

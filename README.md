@@ -1,12 +1,12 @@
 # Remote Play for the TrimUI Smart Pro
 
-**Personal preview 0.2 · original TG5040 · stock Linux**
+**Personal preview 0.2.1 · original TG5040 · stock Linux**
 
 [Build instructions](#build-and-verification) · [Device check](check.png) · [Settings](settings.png) · [Host selection](hosts.png)
 
 This independent client targets Steam Remote Play on a trusted home network. Steam on your PC handles pairing and hosting. The client needs no Sunshine, Moonlight, Flatpak, firmware replacement or additional PC service.
 
-**Experimental source preview. Keep testing offline.** The ARM64 app has been cross-compiled and checked on Windows. No physical Smart Pro or live Steam host was used. Startup, display orientation, controls, sound, codec compatibility, live pairing and playable streaming still need a hardware trial. This is an unofficial project. No installable release is published here.
+**Experimental source preview.** A tester reported successful pairing and brief streaming on 0.2, followed by a control timeout. Version 0.2.1 addresses a matching failure in offline tests. It still needs a hardware trial. This is an unofficial project. No installable release is published here.
 
 ![Home screen rendered by the Windows preview harness](home.png)
 
@@ -17,6 +17,8 @@ Static inspection of TrimUI's [TG5040 v1.1.1 image](https://github.com/trimui/fi
 The client sends neutral controls on a stale picture, loss of focus, host lock or video stop. The user must release the controls after a fresh frame. This works in simulation. The direct UDP media path still lacks independent packet authentication. Use an isolated, trusted network for a future supervised trial and keep personal accounts out of early testing. See [security changes and remaining checks](VERIFICATION.md).
 
 ## Install and check the device
+
+When upgrading from 0.2, back up the app, then merge the new package into the existing folder. Replace the packaged files together, including `launch.sh` and `bin/remoteplay`. Keep `preferences.json`. Pair again after restarting. On a device with swapped face buttons, physical B selects and A goes back until remapped. Try streaming for a minute, first with no input and then with the controller. If a timeout appears, record the stage and all three counts. ACK counts matched receipts, NACK counts negative replies, and bare counts ignored checksum-free ACK packets. These are local session counters.
 
 1. Build the preview using the instructions below. Its ZIP is written to `dist/RemotePlay-TG5040-preview.zip`. Confirm the handheld is the original Smart Pro TG5040. Record its firmware version. Use a separate backed-up test card. Shut down before removing the card.
 2. Extract the ZIP to a temporary folder on the PC. Copy only the extracted `Apps/RemotePlay` directory into the card's existing `Apps` directory. Preserve other apps. If a folder called RemotePlay already exists, back it up separately first. Check for `Apps/RemotePlay/config.json` on the card.
