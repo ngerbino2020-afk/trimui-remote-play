@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"github.com/ebitengine/purego"
@@ -46,29 +45,32 @@ type native struct {
 const h264hash = "9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82"
 const opusHash = "70eda5b43974a0adfc9eea77f2a1c3dc0a49f68dd181b8cb1816e73bb2d38ccb"
 
-func (n *native) verified(name, digest string) (uintptr, error) {
-	exe, e := os.Executable()
-	if e != nil {
-		return 0, e
-	}
-	path := filepath.Join(filepath.Dir(exe), "..", "lib", name)
+func (n *native) verified(path, digest string) (uintptr, error) {
 	f, e := os.Open(path)
 	if e != nil {
 		return 0, e
 	}
 	n.files = append(n.files, f)
 	info, e := f.Stat()
-	if e != nil || !info.Mode().IsRegular() || info.Size() > 8<<20 {
+	if e != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 8<<20 {
 		return 0, malformed
 	}
-	hash := sha256.New()
-	if _, e = io.Copy(hash, f); e != nil || fmt.Sprintf("%x", hash.Sum(nil)) != digest {
+	if e = copyImage(io.Discard, f, info.Size(), 8<<20, digest); e != nil {
 		return 0, malformed
 	}
 	// Load the same file descriptor that was checked.
 	return purego.Dlopen(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), purego.RTLD_NOW|purego.RTLD_LOCAL)
 }
-func loadCodecs() (codecs, error) {
+func loadCodecs(memory bool) (codecs, error) {
+	video, audio := "/proc/self/fd/4", "/proc/self/fd/5"
+	if !memory {
+		exe, e := os.Executable()
+		if e != nil {
+			return nil, e
+		}
+		dir := filepath.Join(filepath.Dir(exe), "..", "lib")
+		video, audio = filepath.Join(dir, "libopenh264.so"), filepath.Join(dir, "libopus.so")
+	}
 	n := new(native)
 	success := false
 	defer func() {
@@ -78,9 +80,9 @@ func loadCodecs() (codecs, error) {
 	}()
 	var e error
 	// Keep the descriptors distinct for dynamic loader path caching.
-	n.vh, e = n.verified("libopenh264.so", h264hash)
+	n.vh, e = n.verified(video, h264hash)
 	if e != nil {
-		return nil, errors.New("OpenH264 missing, changed or incompatible")
+		return nil, fmt.Errorf("OpenH264 unavailable: %w", e)
 	}
 	var create func(*unsafe.Pointer) int32
 	purego.RegisterLibFunc(&create, n.vh, "WelsCreateDecoder")
@@ -96,9 +98,9 @@ func loadCodecs() (codecs, error) {
 	if init(n.video, &decoderOptions{layer: 255, size: 8}) != 0 {
 		return nil, errors.New("Cannot initialize H.264")
 	}
-	n.ah, e = n.verified("libopus.so", opusHash)
+	n.ah, e = n.verified(audio, opusHash)
 	if e != nil {
-		return nil, errors.New("Opus missing, changed or incompatible")
+		return nil, fmt.Errorf("Opus unavailable: %w", e)
 	}
 	var makeAudio func(int32, int32, *int32) unsafe.Pointer
 	purego.RegisterLibFunc(&makeAudio, n.ah, "opus_decoder_create")

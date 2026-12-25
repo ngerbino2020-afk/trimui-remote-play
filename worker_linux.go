@@ -13,11 +13,28 @@ import (
 // Re-exec with a clean environment and lower privileges before any media is
 // passed to native code. Stock TG5040 1.1.1 has no seccomp or namespace support.
 func newNative() (codecs, error) {
+	return openDecoder(startDecoder)
+}
+
+func startDecoder(memory bool) (codecs, error) {
 	path, e := os.Executable()
 	if e != nil {
-		return nil, workerFailure
+		return nil, &launchFailure{"program path", e}
 	}
+	stage := "card launch"
 	cmd := exec.Command(path, "--codec-worker")
+	if memory {
+		files, err := decoderImages(path)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range files {
+			defer file.Close()
+		}
+		stage = "RAM launch"
+		cmd = exec.Command("/proc/self/fd/3", "--codec-worker-ram")
+		cmd.ExtraFiles = files
+	}
 	cmd.Dir = "/"
 	cmd.Env = []string{"LD_LIBRARY_PATH=/lib:/usr/lib", "GOTRACEBACK=none", "GOMAXPROCS=2", "GOMEMLIMIT=64MiB"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
@@ -26,17 +43,17 @@ func newNative() (codecs, error) {
 	}
 	in, e := cmd.StdinPipe()
 	if e != nil {
-		return nil, workerFailure
+		return nil, &launchFailure{"pipe", e}
 	}
 	out, e := cmd.StdoutPipe()
 	if e != nil {
 		in.Close()
-		return nil, workerFailure
+		return nil, &launchFailure{"pipe", e}
 	}
-	if cmd.Start() != nil {
+	if e = cmd.Start(); e != nil {
 		in.Close()
 		out.Close()
-		return nil, errors.New("Cannot start decoder. Check card permissions.")
+		return nil, &launchFailure{stage, e}
 	}
 	b := &bridge{input: in, output: out, kill: func() {
 		cmd.Process.Kill()
@@ -49,22 +66,36 @@ func newNative() (codecs, error) {
 	timer.Stop()
 	if e != nil || ready[0] != 1 {
 		b.close()
+		if ready[0] == 3 && memory {
+			return nil, &launchFailure{"RAM libraries", syscall.EACCES}
+		}
+		if ready[0] == 3 && !memory {
+			return nil, &launchFailure{"card libraries", syscall.EACCES}
+		}
+		if ready[0] == 4 {
+			return nil, errors.New("Decoder library check failed. Verify package.")
+		}
 		if ready[0] == 2 {
 			return nil, errors.New("Cannot restrict decoder privileges")
 		}
-		return nil, errors.New("Decoder startup failed. Check libraries and card access.")
+		return nil, errors.New("Decoder did not respond. Restart handheld.")
 	}
 	return b, nil
 }
-func codecWorker() {
+func codecWorker(memory bool) {
 	if os.Getuid() == 0 || os.Geteuid() == 0 || os.Getegid() == 0 ||
 		unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != nil ||
 		unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}) != nil {
 		os.Stdout.Write([]byte{2})
 		return
 	}
-	c, err := loadCodecs()
+	c, err := loadCodecs(memory)
 	if err != nil {
+		status := byte(4)
+		if errors.Is(err, syscall.EACCES) {
+			status = 3
+		}
+		os.Stdout.Write([]byte{status})
 		return
 	}
 	defer c.close()

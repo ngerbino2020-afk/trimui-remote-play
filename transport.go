@@ -193,11 +193,18 @@ func (f *fragments) accept(p packet, emit func([]byte)) {
 }
 
 type outstanding struct {
-	q           packet
-	sent        time.Time
-	hidKind     int
-	activeInput bool
-	generation  uint64
+	q                          packet
+	sent                       time.Time
+	hidKind                    int
+	setupOp                    int
+	setupOK                    bool
+	deviceEpoch, samplesAtSend uint64
+	activeInput                bool
+	sampleID                   uint64
+	snapshot                   [48]byte
+	initialIdle, rejected      bool
+	acksAtSend                 uint32
+	generation                 uint64
 }
 type link struct {
 	conn          interface{ Write([]byte) (int, error) }
@@ -315,14 +322,18 @@ func (l *link) receive(q packet) {
 			if q.kind == ack {
 				l.acks++
 				delete(l.pending, q.id)
+				if item.sampleID != 0 {
+					l.receivedSample(item.sampleID)
+				}
 			} else {
 				l.nacks++
 				// Only expedite the first retry. A burst of duplicate NACKs
 				// must not consume the whole budget in a single network tick.
 				if item.q.attempt == 0 {
 					item.sent = time.Time{}
-					l.pending[q.id] = item
 				}
+				item.rejected = true
+				l.pending[q.id] = item
 			}
 		}
 		return
@@ -373,12 +384,48 @@ func (l *link) datagram(b []byte) {
 	}
 }
 
+func (item outstanding) padStage() string {
+	if item.hidKind == 1 {
+		return "announce"
+	}
+	switch item.setupOp {
+	case 2:
+		return "open"
+	case 5:
+		return "read"
+	case 7:
+		return "feature"
+	case 8, 9, 10:
+		return "identity"
+	}
+	return "setup"
+}
+
 func (l *link) maintain(now time.Time) {
+	if l.phase == 4 && now.Sub(l.sentInput) >= 4*time.Millisecond {
+		// If the latest receipt is missing, sample the current state
+		// once under a fresh ID. Keep the original deadline running.
+		if !l.hid.recheck.IsZero() && !now.Before(l.hid.recheck) {
+			p, ok := l.pending[l.hid.recheckID]
+			l.hid.recheck = time.Time{}
+			l.report(ok && p.sampleID == l.hid.serial)
+			if p.snapshot == l.hid.previous {
+				l.hid.recheck = time.Time{}
+			}
+		} else {
+			l.report(false)
+		}
+		l.sentInput = now
+	}
+	if l.err != nil {
+		return
+	}
+	refreshPad := false
 	for id, p := range l.pending {
 		// Keep the original short retry window for button/axis reports.
 		// Space other retries out to 40, 80, then 160 ms on a busy link.
 		delay := 40 * time.Millisecond
-		if p.hidKind != 3 && !p.activeInput {
+		if p.initialIdle || (p.hidKind != 3 && !p.activeInput) {
 			delay <<= min(p.q.attempt, 2)
 		}
 		if now.Sub(p.sent) >= delay {
@@ -395,10 +442,24 @@ func (l *link) maintain(now time.Time) {
 						}
 						stage = "Keepalive"
 					case 106:
-						stage = "Controller"
-						if p.hidKind != 3 {
-							stage = "Gamepad setup"
+						if p.hidKind == 3 {
+							// Before the first input there is no pressed button
+							// to release. Require independent host progress.
+							if p.initialIdle && !p.rejected && !l.hid.hadInput && l.phase == 4 && l.acks != p.acksAtSend && l.io.freshPicture(now) {
+								delete(l.pending, id)
+								continue
+							}
+							state := "release"
+							if p.initialIdle {
+								state = "idle"
+							} else if p.activeInput {
+								state = "input"
+							}
+							l.err = fmt.Errorf("Controller timeout (%s, pad %d/%d, ACK %d, NACK %d)", state, l.hid.receipts, l.hid.serial, l.acks, l.nacks)
+							return
 						}
+						l.err = fmt.Errorf("Gamepad %s timeout (start %d, ACK %d, NACK %d)", p.padStage(), flag(l.hid.started), l.acks, l.nacks)
+						return
 					}
 				}
 				l.err = fmt.Errorf("%s timeout (ACK %d, NACK %d, bare %d)", stage, l.acks, l.nacks, l.bareAcks)
@@ -406,29 +467,38 @@ func (l *link) maintain(now time.Time) {
 			}
 			if p.activeInput {
 				gen, _ := l.io.current()
-				if _, allowed := l.io.controls(now); !allowed || p.generation != gen {
+				if _, allowed := l.io.controls(now); !allowed || p.generation != gen || !l.hid.enabled || !l.hid.opened || !l.hid.started {
 					l.err = errors.New("Input interrupted. Reconnect to continue.")
 					return
 				}
 			}
+			// A lost post-start feature reply receipt may need fresh
+			// evidence of controller progress. Request one current sample.
+			if p.q.attempt == 2 && p.setupFor(l.hid.deviceEpoch) && l.hid.started && p.samplesAtSend == l.hid.serial {
+				refreshPad = true
+			}
 			p.q.attempt++
 			p.sent = now
 			l.pending[id] = p
+			if p.sampleID != 0 && p.snapshot != l.hid.previous {
+				// Do not replay an obsolete button press while waiting
+				// for the host to acknowledge its replacement.
+				continue
+			}
 			l.send(p.q)
 		}
 	}
 	if l.phase != 4 {
 		return
 	}
+	if refreshPad && l.err == nil {
+		l.report(true)
+	}
 	if l.videoChan != 0 && now.Sub(l.refresh) >= 100*time.Millisecond && l.io.needKey.Swap(false) {
 		l.refresh = now
 		seq := &l.channel[l.videoChan].next
 		l.send(packet{kind: lossy, channel: l.videoChan, id: *seq, body: []byte{2}})
 		*seq++
-	}
-	if now.Sub(l.sentInput) >= 4*time.Millisecond {
-		l.report(false)
-		l.sentInput = now
 	}
 }
 func stream(ctx context.Context, network network, g grant, user uint64, p profile, pipe *pipeline) error {

@@ -1,6 +1,28 @@
-# Stock TG5040 preview 0.2.1
+# Stock TG5040 preview 0.2.4
 
-**The 0.2.1 fix has only been tested offline.** A tester reported that 0.2 paired and streamed briefly before a control timeout. The precise missing message on that device is unknown. No reference program, reference script, firmware executable or ARM64 codec was run for this update.
+**Version 0.2.4 has only been tested offline during development.** A tester reported that 0.2 paired and streamed briefly before a control timeout. The precise missing message on that device is unknown. No reference program, reference script, firmware executable or ARM64 codec was run for this update.
+
+## Gamepad setup in 0.2.4
+
+A tester reported a gamepad setup timeout with the PC screen visible and no input. The earlier build reproduced it in simulation when Steam requested input and acknowledged a neutral report while separate setup receipts were missing. The specific missing message on the device is unknown.
+
+The client tracks successful setup replies for the current open device. A protected start or refresh request can retire them. For a response sent after subscription, the client can send a fresh sample and use a matching later controller receipt as evidence of progress. These rules do not clear explicitly rejected replies or acknowledge button input. The [HID message definitions](https://github.com/SteamTracking/Protobufs/blob/master/steam/steammessages_hiddevices.proto) identify the commands and device fields. The recovery behavior is a client policy.
+
+The local menu translates A and B on the reported stock layout. Offline tests exercise the physical button mapping separately from the full report sent to Steam. Verify the menu, ten seconds of idle playback, and a single D-pad press and release on hardware.
+
+## Controller receipts in 0.2.3
+
+A tester reported a controller timeout before touching the controls, with 20 matched ACKs, zero NACKs and zero bare ACKs. The counters alone cannot identify the missing packet. A simulation reproduced that display by withholding the receipt for an initial neutral report.
+
+The client takes a fresh full sample after 160 ms without a receipt. A newer acknowledged full sample can supersede an older one unless the host explicitly rejected the older packet. This does not establish whether the host processed each intermediate input. Before any active input, a missed neutral receipt can expire after bounded retries only with fresh frames and additional matched ACKs. Small center readings are filtered in streamed controls (up to 1024 for sticks and 256 for triggers). Unconfirmed presses and releases keep their short deadline.
+
+The offline tests include 12 seconds of idle playback with no controller receipts, recovery on first input, delayed and reordered replies, packet ID rollover, explicit negative replies, interrupted input and unconfirmed releases. On the handheld, leave the stream idle for ten seconds, then check a D-pad tap and release in the menu.
+
+## Decoder startup in 0.2.2
+
+The old card permissions message covered every process startup failure. The actual cause on the handheld is unknown. When the worker cannot execute from the card or read its libraries, the client can retry with three read-only, sealed Linux memory files. The program comes from /proc/self/exe. Library hashes are checked before handoff and checked again by the unprivileged worker. The fallback takes roughly 10 MiB of additional memory. A temporary resource shortage gets one delayed retry on the direct path. Privilege failures remain fatal.
+
+Windows tests cover retry decisions, bounds, changed file content and diagnostic privacy. The ARM64 build still needs a physical test of process startup, file seals, library loading and playback. Test the Y button on Device check before pairing.
 
 ## Control timeouts in 0.2.1
 
@@ -20,7 +42,7 @@ With setup replies delivered but separate setup and keepalive acknowledgements s
 
 ## What the tests establish
 
-The 25 Windows tests passed, including repeated shuffled runs. Statement coverage for the main package was 64.4% on Windows. The suite runs the menu, pairing, stream authorization and UDP session loops using scripted input and in-memory peers. The message fixtures include hand-written wire bytes checked against the [discovery schema](https://github.com/SteamDatabase/Protobufs/blob/master/steam/steammessages_remoteclient_discovery.proto) and [stream schema](https://github.com/SteamDatabase/Protobufs/blob/master/steam/steammessages_remoteplay.proto). Some fixtures use the client's own serialization and protection routines. They cannot establish live compatibility. Linux-specific code was cross-compiled and vetted.
+The 39 Windows tests passed, including repeated shuffled runs. Statement coverage for the main package was 66.9% on Windows. The suite runs the menu, pairing, stream authorization and UDP session loops using scripted input and in-memory peers. The message fixtures include hand-written wire bytes checked against the [discovery schema](https://github.com/SteamDatabase/Protobufs/blob/master/steam/steammessages_remoteclient_discovery.proto) and [stream schema](https://github.com/SteamDatabase/Protobufs/blob/master/steam/steammessages_remoteplay.proto). Some fixtures use the client's own serialization and protection routines. They cannot establish live compatibility. Linux-specific code was cross-compiled and vetted.
 
 The two 160 × 96 video fixtures were generated locally with FFmpeg using solid colors, libx264 baseline, zero latency, one frame and removal of SEI metadata. Independent FFmpeg decoding produced Y/U/V values of 81/90/240 and 41/240/110. The in-memory pipe test uses a stub decoder. The actual OpenH264 and Opus checks run on the handheld when Y is pressed.
 

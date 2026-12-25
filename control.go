@@ -19,6 +19,11 @@ type gamepad struct {
 	enabled, announced, opened, started bool
 	version                             byte
 	previous                            [48]byte
+	serial, receipts                    uint64
+	deviceEpoch                         uint64
+	recheck                             time.Time
+	recheckID                           uint16
+	hadInput                            bool
 }
 
 func encodePad(p pad, v byte) (b [48]byte) {
@@ -37,13 +42,31 @@ func (l *link) hidMessage(k int, m message) {
 		l.pending[id] = item
 	}
 }
+
+// Remove small center fluctuations only in the transmitted stick/trigger
+// sample. Device check and button mapping still see the original SDL values.
+func controllerSample(p pad) pad {
+	for i, v := range p.axes {
+		limit := int16(1024)
+		if i >= 4 {
+			limit = 256
+		}
+		if v >= -limit && v <= limit {
+			p.axes[i] = 0
+		}
+	}
+	return p
+}
+
 func (l *link) report(force bool) {
 	h := &l.hid
 	if !h.enabled || !h.started || !h.opened {
 		return
 	}
 	gen, _ := l.io.current()
-	p, _ := l.io.controls(time.Now())
+	now := time.Now()
+	p, _ := l.io.controls(now)
+	p = controllerSample(p)
 	report := encodePad(p, h.version)
 	if !force && report == h.previous {
 		return
@@ -51,10 +74,39 @@ func (l *link) report(force bool) {
 	h.previous = report
 	id := l.channel[1].next
 	l.hidMessage(3, message{}.b(1, message{}.n(1, 1).b(2, message{}.b(1, report[:]))))
-	if item, ok := l.pending[id]; ok && p != (pad{}) {
+	if item, ok := l.pending[id]; ok && l.err == nil {
+		h.serial++
+		h.recheckID = id
+		h.recheck = now.Add(160 * time.Millisecond)
 		item.generation = gen
-		item.activeInput = true
+		item.activeInput = p.buttons != 0 || p.axes != [6]int16{}
+		h.hadInput = h.hadInput || item.activeInput
+		item.initialIdle = !h.hadInput
+		item.acksAtSend = l.acks
+		item.sampleID = h.serial
+		item.snapshot = report
 		l.pending[id] = item
+	}
+}
+
+// Reports carry the entire pad state. An acknowledged newer snapshot
+// supersedes an older sample, but is not a cumulative transport ACK.
+// Never drop an explicit NACK, an unrelated response or a newer sample.
+func (l *link) receivedSample(sampleID uint64) {
+	h := &l.hid
+	h.receipts++
+	if sampleID == h.serial {
+		h.recheck = time.Time{}
+	}
+	for id, older := range l.pending {
+		// A reply sent after subscription can retire once the same
+		// device has a receipt for a report sent after that reply.
+		if h.opened && h.started && older.setupFor(h.deviceEpoch) && sampleID > older.samplesAtSend {
+			delete(l.pending, id)
+		}
+		if older.sampleID != 0 && older.sampleID < sampleID && !older.rejected {
+			delete(l.pending, id)
+		}
 	}
 }
 func (l *link) announce() {
@@ -62,14 +114,52 @@ func (l *link) announce() {
 	dev := message{}.n(1, 0).s(2, "sdl://0").n(3, 0x045e).n(4, 0x028e).n(6, 0x0114).s(8, deviceName).n(9, 1).n(10, 5).n(12, uint64(linux)).n(13, 1).n(15, 0x8343ff)
 	l.hidMessage(1, message{}.b(1, dev))
 }
+
+// Starting or refreshing the report subscription and closing the handle
+// are protected host actions that end setup for this particular open.
+func (l *link) finishPadSetup() {
+	for id, item := range l.pending {
+		if item.setupFor(l.hid.deviceEpoch) {
+			delete(l.pending, id)
+		}
+	}
+}
+
+func (item outstanding) setupFor(epoch uint64) bool {
+	return item.hidKind == 2 && item.setupOK && !item.rejected && item.deviceEpoch == epoch
+}
+
+func validPadHandle(p fields) bool {
+	seen := false
+	for _, x := range p {
+		if x.tag != 1 {
+			continue
+		}
+		if seen || x.isBytes || x.num != 1 {
+			return false
+		}
+		seen = true
+	}
+	return true
+}
+
 func (l *link) handlePad(m fields) {
 	h := &l.hid
+	var op int
 	respond := func(result int64, buf []byte) {
 		r := message{}.n(1, m.number(1, 0)).n(2, uint64(result))
 		if buf != nil {
 			r = r.b(3, buf)
 		}
+		id := l.channel[1].next
 		l.hidMessage(2, r)
+		if item, ok := l.pending[id]; ok && l.err == nil {
+			item.setupOp = op
+			item.setupOK = h.opened && result >= 0
+			item.deviceEpoch = h.deviceEpoch
+			item.samplesAtSend = h.serial
+			l.pending[id] = item
+		}
 	}
 	for _, v := range m {
 		if !v.isBytes {
@@ -79,17 +169,28 @@ func (l *link) handlePad(m fields) {
 		if p == nil {
 			return
 		}
-		switch v.tag {
+		op = v.tag
+		// We return handle 1. Permit an omitted handle for the single
+		// open device, but reject incorrect or malformed explicit IDs.
+		if op != 2 && (!h.opened || !validPadHandle(p)) {
+			continue
+		}
+		switch op {
 		case 2:
-			h.opened = string(parse(p.bytes(1)).bytes(2)) == "sdl://0"
-			if h.opened {
+			if string(parse(p.bytes(1)).bytes(2)) == "sdl://0" {
+				h.deviceEpoch++
+				h.opened = true
+				h.started = false
+				h.recheck = time.Time{}
 				l.confirmed(106, 1) // Host recognized the advertised device.
 				h.previous = [48]byte{}
 				respond(1, nil)
 			} else {
 				respond(-1, nil)
 			}
-		case 3:
+		case 3, 13:
+			l.finishPadSetup()
+			h.recheck = time.Time{}
 			h.opened = false
 			h.started = false
 		case 4:
@@ -104,7 +205,9 @@ func (l *link) handlePad(m fields) {
 				l.io.rumble.Store(&buzz{le.Uint16(b[1:]), le.Uint16(b[3:]), min(2000, le.Uint32(b[5:]))})
 			}
 		case 5:
-			respond(int64(min(4096, p.number(2, 0))), nil)
+			// No queued bytes for this synchronous poll. Full reports
+			// are sent separately once the host subscribes.
+			respond(0, nil)
 		case 7:
 			b := p.bytes(2)
 			if len(b) == 0 {
@@ -124,10 +227,13 @@ func (l *link) handlePad(m fields) {
 		case 8, 9, 10:
 			respond(0, []byte{0})
 		case 11, 12:
-			if v.tag == 11 {
+			if op == 11 {
 				h.started = true
 			}
-			l.report(true)
+			if h.started {
+				l.finishPadSetup()
+				l.report(true)
+			}
 		}
 	}
 }

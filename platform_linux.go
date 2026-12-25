@@ -309,8 +309,8 @@ func (s *screen) sample() (pad, bool) {
 }
 func main() {
 	runtime.LockOSThread()
-	if len(os.Args) == 2 && os.Args[1] == "--codec-worker" {
-		codecWorker()
+	if len(os.Args) == 2 && (os.Args[1] == "--codec-worker" || os.Args[1] == "--codec-worker-ram") {
+		codecWorker(os.Args[1] == "--codec-worker-ram")
 		return
 	}
 	s, err := openScreen()

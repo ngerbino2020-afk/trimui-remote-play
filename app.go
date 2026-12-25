@@ -259,6 +259,7 @@ func (a *app) ui(p pad) view {
 	case test:
 		v.check = true
 		v.keys = p
+		v.keys.buttons = a.config.menuButtons(p.buttons)
 		v.heading = "Device check"
 		v.badge = "Offline"
 		v.subtitle = a.screen.controller() + "    /    Press buttons to see their mapping."
@@ -356,6 +357,17 @@ func (a *app) ui(p pad) view {
 	}
 	return v
 }
+
+// On the stock Smart Pro layout, the right physical button (A) is
+// reported in SDL's east/B slot. Only translate local menu events.
+// A manual layout and the pad sampled for a live game are untouched.
+func (p prefs) menuButtons(keys uint16) uint16 {
+	if p.RawMapped || p.Buttons[0] != 0 || p.Buttons[1] != 1 {
+		return keys
+	}
+	return keys&^(okButton|back) | (keys&okButton)<<1 | (keys&back)>>1
+}
+
 func (a *app) action(pressed uint16, raw uint32) bool {
 	if a.page == buttons {
 		a.mapButton(raw)
@@ -644,7 +656,7 @@ func run(s *screen) {
 			}
 		}
 		if edge != 0 || rawEdge != 0 {
-			if a.action(edge, rawEdge) {
+			if a.action(a.config.menuButtons(edge), rawEdge) {
 				return
 			}
 			paint = time.Time{}

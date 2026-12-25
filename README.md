@@ -1,12 +1,12 @@
 # Remote Play for the TrimUI Smart Pro
 
-**Personal preview 0.2.1 · original TG5040 · stock Linux**
+**Personal preview 0.2.4 · original TG5040 · stock Linux**
 
 [Build instructions](#build-and-verification) · [Device check](check.png) · [Settings](settings.png) · [Host selection](hosts.png)
 
 This independent client targets Steam Remote Play on a trusted home network. Steam on your PC handles pairing and hosting. The client needs no Sunshine, Moonlight, Flatpak, firmware replacement or additional PC service.
 
-**Experimental source preview.** A tester reported successful pairing and brief streaming on 0.2, followed by a control timeout. Version 0.2.1 addresses a matching failure in offline tests. It still needs a hardware trial. This is an unofficial project. No installable release is published here.
+**Experimental source preview.** A tester reported successful pairing and brief streaming on 0.2, followed by a control timeout. Version 0.2.1 addressed a matching failure in offline tests. After a decoder launch failure was reported, 0.2.2 added a restricted in-memory fallback and startup diagnostics. Version 0.2.3 addresses a controller timeout reported before any button was pressed. Version 0.2.4 handles missing gamepad setup receipts when Steam has advanced to input reporting. The updated behavior needs a hardware trial. This is an unofficial project. No installable release is published here.
 
 ![Home screen rendered by the Windows preview harness](home.png)
 
@@ -18,7 +18,7 @@ The client sends neutral controls on a stale picture, loss of focus, host lock o
 
 ## Install and check the device
 
-When upgrading from 0.2, back up the app, then merge the new package into the existing folder. Replace the packaged files together, including `launch.sh` and `bin/remoteplay`. Keep `preferences.json`. Pair again after restarting. On a device with swapped face buttons, physical B selects and A goes back until remapped. Try streaming for a minute, first with no input and then with the controller. If a timeout appears, record the stage and all three counts. ACK counts matched receipts, NACK counts negative replies, and bare counts ignored checksum-free ACK packets. These are local session counters.
+When upgrading from 0.2, back up the app, then merge the new package into the existing folder. Replace the packaged files together, including `launch.sh` and `bin/remoteplay`. Keep `preferences.json`. Pair again after restarting. On the tested stock button layout, physical A now selects and B goes back in local menus. This leaves streamed game controls unchanged. Existing custom A/B assignments take precedence. Try streaming for a minute, first with no input and then with the controller. If a timeout appears, record the full text. Controller errors indicate idle, input or release and show controller receipts versus reports sent (pad). ACK counts all matched receipts and NACK counts negative replies. Gamepad setup errors name the step and show whether input reporting started (start 1). Other timeout messages show ignored checksum-free ACK packets (bare). These are local session counters.
 
 1. Build the preview using the instructions below. Its ZIP is written to `dist/RemotePlay-TG5040-preview.zip`. Confirm the handheld is the original Smart Pro TG5040. Record its firmware version. Use a separate backed-up test card. Shut down before removing the card.
 2. Extract the ZIP to a temporary folder on the PC. Copy only the extracted `Apps/RemotePlay` directory into the card's existing `Apps` directory. Preserve other apps. If a folder called RemotePlay already exists, back it up separately first. Check for `Apps/RemotePlay/config.json` on the card.
@@ -47,7 +47,7 @@ Power off before checking `Apps/RemotePlay/startup.txt`. The launcher writes a s
 | `starting`, `interrupted` | Startup began or the process ended unexpectedly. Stop testing if this repeats. |
 | `closed` | The client returned normally. |
 
-If the decoder cannot start, the unprivileged worker may lack access to the app directory or its libraries. Do not give it root privileges. A normal return to the menu does not prove successful streaming.
+For a decoder startup error, use **Check display, sound and controls** and press **Y** (mapped button) to test both codecs without pairing. Record the exact error, including the stage and errno. If card access fails, the app can retry using sealed RAM copies of the running executable and verified libraries. The worker still runs unprivileged. A low-memory or busy error after the automatic retry calls for a full handheld restart. Leave the firmware and card permissions unchanged.
 
 ## Planned live test after offline validation
 
