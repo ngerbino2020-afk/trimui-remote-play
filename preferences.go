@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 )
 
 type prefs struct {
 	Version         int
+	RawMapped       bool
 	Profile         int
 	Muted, Disabled bool
 	DigitalTriggers bool
@@ -30,9 +32,12 @@ func (p prefs) valid() bool {
 	if p.Version != 1 || p.Profile < 0 || p.Profile >= len(profiles) {
 		return false
 	}
-	used := uint16(0)
-	for _, x := range p.Buttons {
-		if x < 0 || x > 15 || used&(1<<x) != 0 {
+	used := uint32(0)
+	for i, x := range p.Buttons {
+		if x == -1 && p.RawMapped && (i == 5 || i == 7 || i == 8) {
+			continue
+		}
+		if x < 0 || x > 19 || used&(1<<x) != 0 {
 			return false
 		}
 		used |= 1 << x
@@ -47,7 +52,10 @@ func (p prefs) valid() bool {
 func (p prefs) apply(raw pad) pad {
 	var out pad
 	for i, x := range p.Buttons {
-		if raw.buttons&(1<<x) != 0 {
+		if !p.RawMapped && raw.hasHat && i >= 11 {
+			x = 16 + i - 11
+		}
+		if x >= 0 && raw.physical()&(1<<x) != 0 {
 			out.buttons |= 1 << i
 		}
 	}
@@ -58,10 +66,18 @@ func (p prefs) apply(raw pad) pad {
 			out.axes[i] = int16(-max(-32767, int(raw.axes[-x-1])))
 		}
 	}
+	if raw.hasHat {
+		out.axes[4] = max(out.axes[4], 0)
+		out.axes[5] = max(out.axes[5], 0)
+	}
 	if p.DigitalTriggers {
 		for i := 0; i < 2; i++ {
 			trigger := uint16(1) << (7 + i)
 			out.axes[i+4] = 0
+			if p.Buttons[7+i] == -1 {
+				out.axes[i+4] = max(0, raw.axes[i+4])
+				continue
+			}
 			if out.buttons&trigger != 0 {
 				out.axes[i+4] = 32767
 			}
@@ -97,10 +113,13 @@ func (p prefs) save() bool {
 	err := f.Close()
 	return e == nil && err == nil && os.Rename(f.Name(), path) == nil
 }
-func suppress(p pad) (pad, bool) {
-	held := p.buttons&chord == chord
-	if held {
-		p.buttons &^= chord
+func (p pad) physical() uint32     { return uint32(p.buttons) | uint32(p.hat)<<16 }
+func countPhysical(raw uint32) int { return bits.OnesCount32(raw) }
+func (p *pad) applyHat(hat byte) {
+	p.hasHat = true
+	for i, mask := range []byte{1, 4, 8, 2} {
+		if hat&mask != 0 {
+			p.hat |= 1 << i
+		}
 	}
-	return p, held
 }

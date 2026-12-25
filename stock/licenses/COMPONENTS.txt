@@ -1,4 +1,4 @@
-Remote Play for TrimUI Smart Pro TG5040    |    preview 0.1
+Remote Play for TrimUI Smart Pro TG5040    |    preview 0.2
 
 Independent, unofficial client. Steam and Steam Link are trademarks of Valve.
 Requires a stock SDL2 runtime. No Valve software is distributed here.
@@ -16,5 +16,5 @@ https://www.mozilla.org/MPL/2.0/
 https://github.com/mozilla-firefox/firefox/blob/release/security/nss/lib/ckfw/builtins/certdata.txt
 
 Go and Go fonts, github.com/coder/websocket, github.com/ebitengine/purego,
-golang.org/x/image, golang.org/x/text, google.golang.org/protobuf.
+golang.org/x/image, golang.org/x/sys, golang.org/x/text, google.golang.org/protobuf.
 See GoModules.txt for versions and other files here for notices.

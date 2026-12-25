@@ -6,6 +6,8 @@ import (
 )
 
 type pad struct {
+	hat     uint8
+	hasHat  bool
 	axes    [6]int16
 	buttons uint16
 }
@@ -33,16 +35,20 @@ func (l *link) report(force bool) {
 	if !h.enabled || !h.started || !h.opened {
 		return
 	}
-	p := l.io.pad.Load()
-	if p == nil {
-		return
-	}
-	report := encodePad(*p, h.version)
+	gen, _ := l.io.current()
+	p, _ := l.io.controls(time.Now())
+	report := encodePad(p, h.version)
 	if !force && report == h.previous {
 		return
 	}
 	h.previous = report
+	id := l.channel[1].next
 	l.hidMessage(3, message{}.b(1, message{}.n(1, 1).b(2, message{}.b(1, report[:]))))
+	if item, ok := l.pending[id]; ok && p != (pad{}) {
+		item.generation = gen
+		item.activeInput = true
+		l.pending[id] = item
+	}
 }
 func (l *link) announce() {
 	linux := int64(-203)
@@ -70,6 +76,7 @@ func (l *link) handlePad(m fields) {
 		case 2:
 			h.opened = string(parse(p.bytes(1)).bytes(2)) == "sdl://0"
 			if h.opened {
+				h.previous = [48]byte{}
 				respond(1, nil)
 			} else {
 				respond(-1, nil)
@@ -131,6 +138,7 @@ func (l *link) negotiate(m fields) {
 		l.err = errors.New("Host needs Opus audio")
 		return
 	}
+	l.offered = true
 	l.hid.announced = m.number(4, 0) != 0
 	mode := message{}.n(1, flag(m.number(1, 0) != 0)).n(2, 3).n(3, 4).n(5, flag(l.hid.announced)).n(6, 0)
 	p := l.settings
@@ -167,7 +175,7 @@ func (l *link) control(buf []byte) {
 		l.phase = 3
 		return
 	}
-	if l.phase < 3 {
+	if l.phase < 3 || (l.phase == 3 && k != 3 && k != 4 && k != 83 && k != 129) || (l.phase == 4 && (k == 3 || k == 4)) {
 		return
 	}
 	plain, ok := l.auth.open(body)
@@ -182,38 +190,56 @@ func (l *link) control(buf []byte) {
 	case 3:
 		l.negotiate(m)
 	case 4:
+		agreed := parse(m.bytes(1))
+		if !l.offered || agreed.number(2, 0) != 3 || agreed.number(3, 0) != 4 {
+			l.err = errors.New("PC selected an unsupported streaming mode")
+			return
+		}
+		l.hid.announced = l.hid.announced && agreed.number(5, 0) != 0
 		l.command(5, nil)
 		l.phase = 4
 		if l.hid.announced {
 			l.announce()
 		}
 		l.io.connected.Store(true)
-		l.io.lastPicture.Store(time.Now().UnixMilli())
+		l.io.videoState(false, time.Now())
 	case 50:
 		ch := m.number(2, 0)
-		if ch < 2 || ch > 31 || m.number(3, 0) != 3 || m.number(5, 48000) != 48000 || m.number(6, 2) > 2 {
+		if ch < 2 || ch > 31 || ch == uint64(l.videoChan) || m.number(3, 0) != 3 || m.number(5, 48000) != 48000 || m.number(6, 2) != 2 {
 			l.err = errors.New("Unsupported audio format")
 			return
 		}
+		l.resetChannel(l.audioChan)
 		l.audioChan = byte(ch)
 	case 51:
+		l.resetChannel(l.audioChan)
 		l.audioChan = 0
 	case 52:
 		ch := m.number(1, 0)
-		if ch < 2 || ch > 31 || m.number(2, 0) != 4 || m.number(4, 0) > 1920 || m.number(5, 0) > 1088 {
+		if ch < 2 || ch > 31 || ch == uint64(l.audioChan) || m.number(2, 0) != 4 || m.number(4, 0) > 1920 || m.number(5, 0) > 1088 {
 			l.err = errors.New("Unsupported video format")
 			return
 		}
+		l.resetChannel(l.videoChan)
 		l.videoChan = byte(ch)
 		l.pictures = assembler{}
-		l.io.needKey.Store(true)
+		l.io.videoState(true, time.Now())
 	case 53:
+		l.resetChannel(l.videoChan)
 		l.videoChan = 0
-		l.io.picture.Store(nil)
+		l.pictures = assembler{}
+		l.io.videoState(false, time.Now())
+		l.report(false)
 	case 98:
-		l.io.locked.Store(m.number(1, 0) == 4)
+		l.io.lockState(m.number(1, 0) == 4, time.Now())
+		l.report(false)
 	case 99:
-		l.hid.enabled = parse(m.bytes(1)).number(11, flag(l.hid.enabled)) != 0
+		enabled := parse(m.bytes(1)).number(11, flag(l.hid.enabled)) != 0
+		if l.hid.enabled != enabled {
+			l.io.pause(false, true, time.Now())
+			l.report(true)
+			l.hid.enabled = enabled
+		}
 	case 106:
 		if l.phase == 4 && l.hid.announced {
 			for _, x := range m {

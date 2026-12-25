@@ -68,7 +68,7 @@ func (n *native) verified(name, digest string) (uintptr, error) {
 	// Load the same file descriptor that was checked.
 	return purego.Dlopen(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), purego.RTLD_NOW|purego.RTLD_LOCAL)
 }
-func newNative() (codecs, error) {
+func loadCodecs() (codecs, error) {
 	n := new(native)
 	success := false
 	defer func() {

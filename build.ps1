@@ -58,18 +58,21 @@ $dest=Join-Path $PSScriptRoot 'dist/Apps/RemotePlay'
 foreach ($folder in 'lib','licenses','bin'){$null=[IO.Directory]::CreateDirectory("$dest/$folder")}
 Invoke-CheckedGo vet ./...
 Invoke-CheckedGo test -c -o "$local/arm.test" .
-Invoke-CheckedGo build -trimpath -buildvcs=false -o "$PSScriptRoot/dist/remoteplay.debug" .
-Invoke-CheckedGo build -trimpath -buildvcs=false -ldflags '-s -w' -o "$dest/bin/remoteplay" .
+Invoke-CheckedGo build -buildmode=pie -trimpath -buildvcs=false -ldflags '-bindnow' -o "$PSScriptRoot/dist/remoteplay.debug" .
+Invoke-CheckedGo build -buildmode=pie -trimpath -buildvcs=false -ldflags '-s -w -bindnow' -o "$dest/bin/remoteplay" .
 Copy-Item -LiteralPath "$deps/$video" -Destination "$dest/lib/libopenh264.so" -Force
 Copy-Item -LiteralPath $audio -Destination "$dest/lib/libopus.so" -Force
 Copy-Item -LiteralPath 'stock/config.json','icon.png' -Destination $dest -Force
 $scriptText=[IO.File]::ReadAllText("$PSScriptRoot/stock/launch.sh").Replace("`r",'')
+$binaryDigest=(Get-FileHash -LiteralPath "$dest/bin/remoteplay" -Algorithm SHA256).Hash.ToLowerInvariant()
+$scriptText=$scriptText.Replace('@BINARY_SHA256@',$binaryDigest)
 [IO.File]::WriteAllText("$dest/launch.sh",$scriptText)
 $mod=Join-Path $env:GOPATH 'pkg/mod'
 $licenseFiles=@{
     'Go'="$(go env GOROOT)/LICENSE"
     'GoFonts'="$mod/golang.org/x/image@v0.49.0/font/gofont/ttfs/README"
     'Image'="$mod/golang.org/x/image@v0.49.0/LICENSE"
+    'Sys'="$mod/golang.org/x/sys@v0.51.0/LICENSE"
     'Text'="$mod/golang.org/x/text@v0.45.0/LICENSE"
     'Protobuf'="$mod/google.golang.org/protobuf@v1.36.12/LICENSE"
     'Websocket'="$mod/github.com/coder/websocket@v1.8.17/LICENSE.txt"
@@ -85,25 +88,7 @@ $files=@('config.json','icon.png','launch.sh','bin/remoteplay','lib/libopus.so',
 $files=$files|Sort-Object
 $files | ForEach-Object { (Get-FileHash "$dest/$_").Hash.ToLowerInvariant()+"  "+$_ } | Set-Content "$dest/SHA256SUMS.txt" -Encoding utf8NoBOM
 $zipPath=Join-Path $PSScriptRoot 'dist/RemotePlay-TG5040-preview.zip'
-$stream=[IO.File]::Open($zipPath,[IO.FileMode]::Create)
-$zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach($path in ($files+@('SHA256SUMS.txt'))){
-        $entry=$zip.CreateEntry("Apps/RemotePlay/$path")
-        if($path -in 'bin/remoteplay','launch.sh'){$entry.ExternalAttributes=0x81ed0000}
-        $entry.LastWriteTime=[DateTimeOffset]::new(2026,12,24,0,0,0,[TimeSpan]::Zero)
-        $inputFile=[IO.File]::OpenRead("$dest/$path")
-        $outputFile=$entry.Open()
-        try{$inputFile.CopyTo($outputFile)}finally{$inputFile.Dispose();$outputFile.Dispose()}
-    }
-} finally {$zip.Dispose();$stream.Dispose()}
-$check=[IO.Compression.ZipFile]::OpenRead($zipPath)
-try{
-    foreach($entry in $check.Entries){
-        $item=$entry.Open()
-        try{$hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($item))}finally{$item.Dispose()}
-        Confirm-FileDigest ("$PSScriptRoot/dist/"+$entry.FullName) $hash
-    }
-    "Verified $($check.Entries.Count) archive entries"
-}finally{$check.Dispose()}
+$env:GOOS='windows'
+$env:GOARCH='amd64'
+Invoke-CheckedGo run ./internal/packagezip $dest $zipPath @files
 Get-FileHash -LiteralPath $zipPath | Format-List Hash,Path

@@ -140,7 +140,7 @@ func TestSyntheticSteamSession(t *testing.T) {
 	key := bytes.Repeat([]byte{21}, 16)
 	l := link{conn: &dst, local: 13, auth: protection{key: key}, settings: profiles[0], pending: map[uint16]outstanding{}, io: newPipeline()}
 	l.hid.enabled = true
-	l.receive(packet{kind: connected, source: 18})
+	l.receive(packet{kind: connected, source: 18, target: 13})
 	if l.phase != 1 || dst.packets[0].body[0] != 6 {
 		t.Fatal("handshake")
 	}
@@ -150,13 +150,13 @@ func TestSyntheticSteamSession(t *testing.T) {
 		if k != 7 && k != 2 {
 			m = pc.seal(m)
 		}
-		l.receive(packet{source: 18, channel: 1, kind: 5, id: id, body: append([]byte{k}, m...)})
+		l.receive(packet{source: 18, target: 13, channel: 1, kind: 5, id: id, body: append([]byte{k}, m...)})
 		id++
 	}
 	send(7, nil)
 	send(2, message{}.n(1, 0))
 	send(3, message{}.n(1, 1).n(2, 3).n(3, 4).n(4, 1))
-	send(4, nil)
+	send(4, []byte{0x0a, 6, 0x10, 3, 0x18, 4, 0x28, 1})
 	send(50, message{}.n(2, 3).n(3, 3))
 	send(52, message{}.n(1, 4).n(2, 4))
 	if l.err != nil || l.phase != 4 || l.videoChan != 4 || l.audioChan != 3 || !l.hid.announced {
@@ -167,7 +167,13 @@ func TestSyntheticSteamSession(t *testing.T) {
 	if !l.hid.opened || !l.hid.started {
 		t.Fatal("pad")
 	}
-	l.io.pad.Store(&pad{buttons: 7})
+	now := time.Now()
+	gen, _ := l.io.current()
+	if !l.io.presented(&frame{generation: gen, created: now}, now) {
+		t.Fatal("presentation")
+	}
+	l.io.sample(pad{}, now)
+	l.io.sample(pad{buttons: 7}, now)
 	l.report(false)
 	if l.hid.previous[16] != 7 {
 		t.Fatal("input")
@@ -183,6 +189,7 @@ func TestSyntheticSteamSession(t *testing.T) {
 }
 func TestMedia(t *testing.T) {
 	p := newPipeline()
+	p.videoState(true, time.Now())
 	var a assembler
 	b := make([]byte, 20)
 	b[0] = 1
@@ -240,8 +247,8 @@ func TestLocalOnly(t *testing.T) {
 	if c.valid() {
 		t.Fatal("duplicate")
 	}
-	gp, held := suppress(pad{buttons: chord | 2})
-	if !held || gp.buttons != 2 {
+	gp, held := new(escapeGesture).filter(pad{buttons: chord | 2}, uint32(chord|2), time.Now())
+	if !held || gp.buttons != 0 {
 		t.Fatal("chord")
 	}
 	a := app{config: defaults()}

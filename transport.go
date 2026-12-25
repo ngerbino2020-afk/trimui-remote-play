@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"hash/crc32"
-	"net"
 	"time"
 )
 
@@ -51,74 +50,106 @@ func (q packet) marshal() []byte {
 	return le.AppendUint32(b, crc32.Checksum(b, checksum))
 }
 func decodePacket(p []byte) (packet, bool) {
-	if len(p) < 13 || len(p) > 8192 || p[4] >= 32 {
+	if len(p) < 17 || len(p) > 8192 || p[4] >= 32 || p[0]&128 == 0 || p[0]&127 > disconnect {
 		return packet{}, false
 	}
-	if p[0]&128 != 0 {
-		if len(p) < 17 {
-			return packet{}, false
-		}
-		n := len(p) - 4
-		if crc32.Checksum(p[:n], checksum) != le.Uint32(p[n:]) {
-			return packet{}, false
-		}
-		p = p[:n]
+	n := len(p) - 4
+	if crc32.Checksum(p[:n], checksum) != le.Uint32(p[n:]) {
+		return packet{}, false
 	}
+	p = p[:n]
 	return packet{p[0] & 127, p[4], p[2], p[3], p[1], le.Uint16(p[5:]), le.Uint16(p[7:]), p[13:]}, true
 }
 
-type ordered struct {
-	start bool
-	next  uint16
-	slots map[uint16]packet
+type receipt struct {
+	id        uint16
+	kind      byte
+	fragments uint16
+	crc       uint32
 }
 
-func (w *ordered) accept(q packet, emit func([]byte)) {
+func (q packet) receipt() receipt {
+	return receipt{q.id, q.kind, q.fragments, crc32.Checksum(q.body, checksum)}
+}
+
+type ordered struct {
+	start     bool
+	next      uint16
+	slots     map[uint16]packet
+	delivered [256]receipt
+}
+
+// An early continuation is kept provisionally. Withhold its ACK until the
+// first header establishes the receive window, so it is safe to prune it.
+func (w *ordered) accept(q packet, emit func([]byte)) bool {
+	if len(q.body) == 0 || q.kind != reliable && q.kind != continuation || q.kind == reliable && q.fragments >= 256 {
+		return false
+	}
+	if w.slots == nil {
+		w.slots = make(map[uint16]packet)
+	}
 	if !w.start {
-		if q.kind != reliable {
-			return
+		if q.kind == continuation {
+			if len(w.slots) < 255 {
+				q.body = bytes.Clone(q.body)
+				w.slots[q.id] = q
+			}
+			return false
 		}
 		w.start = true
 		w.next = q.id
-		w.slots = make(map[uint16]packet)
+		for k := range w.slots {
+			if k-w.next >= 256 || k == w.next {
+				delete(w.slots, k)
+			}
+		}
 	}
-	if q.id-w.next >= 256 || q.fragments >= 256 && q.kind == reliable {
-		return
+	offset := q.id - w.next
+	if offset >= 256 {
+		return w.next-q.id <= 256 && w.delivered[q.id%256] == q.receipt()
 	}
-	if _, ok := w.slots[q.id]; ok {
-		return
+	if old, ok := w.slots[q.id]; ok {
+		return old.kind == q.kind && old.fragments == q.fragments && bytes.Equal(old.body, q.body)
+	}
+	if offset == 0 && q.kind != reliable {
+		return false
+	}
+	if q.kind == reliable {
+		for j := uint16(1); j <= q.fragments; j++ {
+			if other, ok := w.slots[q.id+j]; ok && other.kind != continuation {
+				return false
+			}
+		}
+		for j := uint16(1); j <= offset; j++ {
+			if prev, ok := w.slots[q.id-j]; ok && prev.kind == reliable && prev.fragments >= j {
+				return false
+			}
+		}
 	}
 	q.body = bytes.Clone(q.body)
 	w.slots[q.id] = q
 	for {
 		h, ok := w.slots[w.next]
-		if !ok {
-			return
+		if !ok || h.kind != reliable {
+			return true
 		}
-		if h.kind != reliable {
-			delete(w.slots, w.next)
-			w.next++
-			continue
-		}
+		size := len(h.body)
 		for j := uint16(1); j <= h.fragments; j++ {
-			if _, ok := w.slots[w.next+j]; !ok {
-				return
+			x, ok := w.slots[w.next+j]
+			if !ok || x.kind != continuation {
+				return true
 			}
+			size += len(x.body)
 		}
-		valid := true
-		var p []byte
+		p := make([]byte, 0, size)
 		for j := uint16(0); j <= h.fragments; j++ {
 			x := w.slots[w.next]
+			w.delivered[w.next%256] = x.receipt()
 			delete(w.slots, w.next)
 			w.next++
-			if j > 0 && x.kind != continuation {
-				valid = false
-			}
 			p = append(p, x.body...)
 		}
-		if valid {
-			emit(p)
-		}
+		emit(p)
 	}
 }
 
@@ -161,14 +192,17 @@ func (f *fragments) accept(p packet, emit func([]byte)) {
 }
 
 type outstanding struct {
-	q    packet
-	sent time.Time
+	q           packet
+	sent        time.Time
+	activeInput bool
+	generation  uint64
 }
 type link struct {
 	conn          interface{ Write([]byte) (int, error) }
 	local, remote byte
 	auth          protection
 	phase         int
+	offered       bool
 	channel       [32]struct {
 		ordered
 		fragments
@@ -205,7 +239,7 @@ func (l *link) command(k byte, m message) {
 	id := l.channel[1].next
 	l.channel[1].next++
 	q := packet{kind: reliable, channel: 1, id: id, body: append([]byte{k}, m...)}
-	l.pending[id] = outstanding{q, time.Now()}
+	l.pending[id] = outstanding{q: q, sent: time.Now()}
 	l.send(q)
 }
 func (l *link) ping(b []byte) {
@@ -227,12 +261,27 @@ func (l *link) ping(b []byte) {
 	}
 	l.send(packet{body: reply})
 }
-func (l *link) receive(q packet) {
-	if q.kind == probe {
-		l.ping(q.body)
+func (l *link) resetChannel(c byte) {
+	if c < 2 {
 		return
 	}
-	if q.kind == connected && l.phase == 0 {
+	l.channel[c].ordered = ordered{}
+	l.channel[c].fragments = fragments{}
+}
+func (l *link) receive(q packet) {
+	if q.channel >= 32 || l.err != nil {
+		return
+	}
+	if q.kind == probe {
+		if q.channel == 0 && (q.target == 0 || q.target == l.local) {
+			l.ping(q.body)
+		}
+		return
+	}
+	if q.target != l.local {
+		return
+	}
+	if q.kind == connected && l.phase == 0 && q.channel == 0 {
 		l.remote = q.source
 		l.phase = 1
 		l.last = time.Now()
@@ -242,19 +291,29 @@ func (l *link) receive(q packet) {
 	if l.phase == 0 || q.source != l.remote {
 		return
 	}
-	l.last = time.Now()
 	c := q.channel
 	if q.kind == disconnect {
 		l.err = errors.New("Steam ended the connection")
 		return
 	}
 	if q.kind == ack || q.kind == nack {
-		if c == 1 {
-			delete(l.pending, q.id)
+		if item, ok := l.pending[q.id]; c == 1 && ok {
+			if q.kind == ack {
+				delete(l.pending, q.id)
+			} else {
+				item.sent = time.Time{}
+				l.pending[q.id] = item
+			}
 		}
 		return
 	}
 	if c == 0 || c != 1 && c != l.videoChan && c != l.audioChan {
+		return
+	}
+	if c != 1 && l.phase != 4 {
+		return
+	}
+	if c == 1 && q.kind != reliable && q.kind != continuation {
 		return
 	}
 	deliver := func(p []byte) {
@@ -262,12 +321,14 @@ func (l *link) receive(q packet) {
 			return
 		}
 		if c == 1 {
+			l.last = time.Now()
 			l.control(p)
 			return
 		}
 		if l.phase != 4 || len(p) < 13 || p[0] != 1 {
 			return
 		}
+		l.last = time.Now()
 		if c == l.videoChan {
 			l.pictures.add(p, l.auth.key, l.io)
 		} else if c == l.audioChan && len(p) <= 4109 {
@@ -276,8 +337,9 @@ func (l *link) receive(q packet) {
 	}
 	switch q.kind {
 	case reliable, continuation:
-		l.send(packet{kind: ack, channel: c, id: q.id, body: le.AppendUint32(nil, stamp())})
-		l.channel[c].ordered.accept(q, deliver)
+		if l.channel[c].ordered.accept(q, deliver) {
+			l.send(packet{kind: ack, channel: c, id: q.id, body: le.AppendUint32(nil, stamp())})
+		}
 	case lossy, piece:
 		l.channel[c].fragments.accept(q, deliver)
 	}
@@ -286,8 +348,15 @@ func (l *link) maintain(now time.Time) {
 	for id, p := range l.pending {
 		if now.Sub(p.sent) >= 40*time.Millisecond {
 			if p.q.attempt >= 20 {
-				delete(l.pending, id)
-				continue
+				l.err = errors.New("PC did not acknowledge control messages")
+				return
+			}
+			if p.activeInput {
+				gen, _ := l.io.current()
+				if _, allowed := l.io.controls(now); !allowed || p.generation != gen {
+					l.err = errors.New("Input interrupted. Reconnect to continue.")
+					return
+				}
 			}
 			p.q.attempt++
 			p.sent = now
@@ -309,9 +378,12 @@ func (l *link) maintain(now time.Time) {
 		l.sentInput = now
 	}
 }
-func stream(ctx context.Context, g grant, user uint64, p profile, pipe *pipeline) error {
+func stream(ctx context.Context, network network, g grant, user uint64, p profile, pipe *pipeline) error {
 	defer clear(g.key)
-	c, e := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(g.target))
+	if !network.local(g.target.Addr()) || g.target.Port() < 1024 || len(g.key) != 16 && len(g.key) != 32 {
+		return malformed
+	}
+	c, e := network.dial(g.target)
 	if e != nil {
 		return noNetwork
 	}
@@ -321,7 +393,7 @@ func stream(ctx context.Context, g grant, user uint64, p profile, pipe *pipeline
 	l.hid.enabled = true
 	defer func() {
 		if l.phase > 0 {
-			pipe.pad.Store(&pad{})
+			pipe.pause(true, true, time.Now())
 			l.report(true)
 			for i := 0; i < 3; i++ {
 				l.send(packet{kind: disconnect})

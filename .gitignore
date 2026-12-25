@@ -16,3 +16,5 @@ preferences.json
 *.deb
 *.debug
 .prefs-*
+startup.txt
+status.??????

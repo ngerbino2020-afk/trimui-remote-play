@@ -10,37 +10,42 @@ import (
 )
 
 type frame struct {
-	w, h   int
-	planes [3][]byte
+	generation uint64
+	created    time.Time
+	w, h       int
+	planes     [3][]byte
 }
 type unit struct {
-	created time.Time
-	data    []byte
-	key     bool
+	created    time.Time
+	data       []byte
+	key        bool
+	generation uint64
+}
+type audioUnit struct {
+	data       []byte
+	generation uint64
 }
 type pipeline struct {
-	audio                      chan []byte
+	audio                      chan audioUnit
 	video                      chan unit
 	failure                    chan error
 	needKey, connected, locked atomic.Bool
-	lastPicture                atomic.Int64
+	guard                      safety
 	decoded, skipped           atomic.Uint64
 	picture                    atomic.Pointer[frame]
-	pad                        atomic.Pointer[pad]
 	rumble                     atomic.Pointer[buzz]
 }
 
 func newPipeline() *pipeline {
-	p := &pipeline{audio: make(chan []byte, 6), video: make(chan unit, 4), failure: make(chan error, 1)}
-	p.pad.Store(&pad{})
-	return p
+	return &pipeline{audio: make(chan audioUnit, 6), video: make(chan unit, 4), failure: make(chan error, 1)}
 }
 func (p *pipeline) enqueueAudio(b []byte) {
-	if len(b) == 0 || len(b) > 4096 {
+	gen, ok := p.current()
+	if !ok || len(b) == 0 || len(b) > 4096 {
 		return
 	}
 	select {
-	case p.audio <- append([]byte{}, b...):
+	case p.audio <- audioUnit{append([]byte{}, b...), gen}:
 	default:
 	}
 }
@@ -56,6 +61,7 @@ func (p *pipeline) queue(u unit) bool {
 }
 
 type assembler struct {
+	generation           uint64
 	synced, started, key bool
 	id, next             uint16
 	data                 []byte
@@ -67,8 +73,15 @@ func (a *assembler) add(b, key []byte, p *pipeline) {
 		return
 	}
 	id, seq, flags := le.Uint16(b[1:]), le.Uint16(b[13:]), b[15]
+	generation, ok := p.current()
+	if !ok {
+		return
+	}
+	if a.generation != generation {
+		*a = assembler{}
+	}
 	if flags&16 != 0 {
-		*a = assembler{synced: true, next: seq, key: true}
+		*a = assembler{generation: generation, synced: true, next: seq, key: true}
 	}
 	if !a.synced || a.next != seq || a.started && id != a.id {
 		a.reset(p)
@@ -115,7 +128,7 @@ func (a *assembler) add(b, key []byte, p *pipeline) {
 		a.data = append(a.data, payload...)
 	}
 	if flags&8 != 0 {
-		if len(a.data) == 0 || !p.queue(unit{time.Now(), a.data, a.key}) {
+		if len(a.data) == 0 || !p.queue(unit{time.Now(), a.data, a.key, generation}) {
 			a.reset(p)
 			return
 		}
@@ -136,11 +149,20 @@ func (p *pipeline) workers(ctx context.Context, c codecs, s soundSink) func() {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		waiting := true
+		var prev uint64
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case u := <-p.video:
+				gen, ok := p.current()
+				if !ok || gen != u.generation {
+					continue
+				}
+				if prev != gen {
+					waiting = true
+					prev = gen
+				}
 				if time.Since(u.created) > 160*time.Millisecond {
 					waiting = true
 					p.skipped.Add(1)
@@ -153,6 +175,13 @@ func (p *pipeline) workers(ctx context.Context, c codecs, s soundSink) func() {
 				}
 				waiting = false
 				pic, e := c.decodeVideo(u.data)
+				if e == workerFailure {
+					select {
+					case p.failure <- e:
+					default:
+					}
+					return
+				}
 				if e != nil {
 					waiting = true
 					p.needKey.Store(true)
@@ -163,7 +192,11 @@ func (p *pipeline) workers(ctx context.Context, c codecs, s soundSink) func() {
 					continue
 				}
 				p.decoded.Add(1)
-				p.lastPicture.Store(time.Now().UnixMilli())
+				pic.generation = u.generation
+				pic.created = u.created
+				if gen, ok := p.current(); !ok || gen != u.generation {
+					continue
+				}
 				if p.picture.Swap(pic) != nil {
 					p.skipped.Add(1)
 				}
@@ -176,7 +209,11 @@ func (p *pipeline) workers(ctx context.Context, c codecs, s soundSink) func() {
 			case <-ctx.Done():
 				return
 			case b := <-p.audio:
-				if pcm := c.decodeAudio(b); len(pcm) > 0 {
+				if gen, ok := p.current(); !ok || gen != b.generation {
+					continue
+				}
+				pcm := c.decodeAudio(b.data)
+				if gen, ok := p.current(); ok && gen == b.generation && len(pcm) > 0 {
 					s.play(pcm)
 				}
 			}
@@ -190,7 +227,7 @@ func (p *pipeline) workers(ctx context.Context, c codecs, s soundSink) func() {
 			case <-ctx.Done():
 				return
 			case now := <-tick.C:
-				if p.connected.Load() && !p.locked.Load() && now.UnixMilli()-p.lastPicture.Load() > 15000 {
+				if p.timedOut(now) {
 					select {
 					case p.failure <- errors.New("No picture. Try a lower video profile."):
 					default:

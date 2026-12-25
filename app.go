@@ -17,6 +17,7 @@ const (
 	test
 	buttons
 	address
+	trust
 	pairing
 	searching
 	choose
@@ -45,6 +46,8 @@ type app struct {
 	pinUpdate   chan string
 	pipe        *pipeline
 	visible     bool
+	escape      escapeGesture
+	rawMapping  bool
 	holding     time.Time
 	step        int
 	draft       prefs
@@ -53,12 +56,14 @@ type app struct {
 
 func (a *app) set(p page) {
 	if p == buttons {
+		a.rawMapping = a.screen != nil && a.screen.joy != 0
 		a.mapStarted = time.Now()
 	}
 	a.page = p
 	a.selected = 0
 	a.pin = ""
 	a.visible = false
+	a.escape = escapeGesture{}
 	a.holding = time.Time{}
 }
 func (a *app) fail(e error) { a.reason = e.Error(); a.set(problem) }
@@ -77,6 +82,9 @@ func (a *app) finish(cancelled bool) {
 	}
 	op := a.page
 	if cancelled {
+		if a.pipe != nil {
+			a.pipe.pause(true, true, time.Now())
+		}
 		a.cancel()
 	}
 	r := <-a.done
@@ -114,12 +122,15 @@ func (a *app) finish(cancelled bool) {
 func (a *app) beginPair() {
 	a.pinUpdate = make(chan string, 1)
 	a.start(pairing, func(ctx context.Context) result {
-		d, e := pair(ctx, func(pin string) { a.pinUpdate <- pin })
+		d, e := pair(ctx, stockNetwork(), func(pin string) { a.pinUpdate <- pin })
 		return result{d: d, err: e}
 	})
 }
 func (a *app) search() {
-	a.start(searching, func(ctx context.Context) result { hosts, e := discover(ctx, a.d); return result{hosts: hosts, err: e} })
+	a.start(searching, func(ctx context.Context) result {
+		hosts, e := discover(ctx, stockNetwork(), a.d)
+		return result{hosts: hosts, err: e}
+	})
 }
 
 type quiet struct{}
@@ -140,7 +151,7 @@ func (a *app) play(h host) {
 		}
 		defer dec.close()
 		prof := profiles[cfg.Profile]
-		g, e := authorize(parent, a.d, h, prof)
+		g, e := authorize(parent, stockNetwork(), a.d, h, prof)
 		if e != nil {
 			return result{err: e}
 		}
@@ -150,7 +161,7 @@ func (a *app) play(h host) {
 		}
 		ctx, cancel := context.WithCancel(parent)
 		join := p.workers(ctx, dec, sound)
-		e = stream(ctx, g, a.d.user, prof, p)
+		e = stream(ctx, stockNetwork(), g, a.d.user, prof, p)
 		cancel()
 		join()
 		return result{err: e}
@@ -163,30 +174,33 @@ var controlNames = []string{"A / Confirm", "B / Back", "X", "Y", "Select", "Menu
 var order = []int{0, 1, 2, 3, 4, 6, 9, 10, 11, 12, 13, 14}
 
 func (a *app) steps() []int {
-	if a.screen != nil && a.screen.joy != 0 {
+	if a.rawMapping {
 		return []int{0, 1, 2, 3, 4, 6, 9, 10, 11, 12, 13, 14, 7, 8, 5}
 	}
 	return order
 }
 
-func (a *app) mapButton(raw uint16) {
+func (a *app) mapButton(raw uint32) {
 	order := a.steps()
 	if a.step >= len(order) {
 		a.set(home)
 		return
 	}
-	if bits.OnesCount16(raw) != 1 {
+	if countPhysical(raw) != 1 {
 		return
 	}
-	idx := bits.TrailingZeros16(raw)
+	idx := bits.TrailingZeros32(raw)
+	if a.rawMapping && a.step >= len(order)-3 && idx == a.draft.Buttons[0] {
+		idx = -1
+	}
 	for _, slot := range order[:a.step] {
-		if a.draft.Buttons[slot] == idx {
+		if idx >= 0 && a.draft.Buttons[slot] == idx {
 			return
 		}
 	}
 	slot := order[a.step]
 	for i, b := range a.draft.Buttons {
-		if b == idx {
+		if idx >= 0 && b == idx {
 			a.draft.Buttons[i] = a.draft.Buttons[slot]
 			break
 		}
@@ -195,7 +209,12 @@ func (a *app) mapButton(raw uint16) {
 	a.step++
 	a.mapStarted = time.Now()
 	if a.step == len(order) {
-		a.draft.DigitalTriggers = len(order) == 15
+		a.draft.DigitalTriggers = a.rawMapping
+		a.draft.RawMapped = a.rawMapping
+		if !a.draft.valid() {
+			a.fail(errors.New("Mapping invalid. Reset settings and retry."))
+			return
+		}
 		a.config = a.draft
 		a.temporary = !a.config.save()
 		a.set(test)
@@ -269,6 +288,14 @@ func (a *app) ui(p pad) view {
 		v.subtitle = "Press each physical control once. Use a different button for each step."
 		v.list = []string{fmt.Sprintf("%d of %d     /     %s", a.step+1, len(order), key)}
 		v.footer = "Wait 20 seconds to cancel. Changes are saved after the last button."
+		if a.rawMapping && a.step >= len(order)-3 {
+			v.subtitle = "Optional button. Tap the A button you mapped to skip."
+		}
+	case trust:
+		v.heading = "Confirm your network"
+		v.subtitle = "Use only a trusted home network. Steam media packets are not authenticated."
+		v.list = []string{"Go back", "I trust this PC and network. Pair with Steam."}
+		v.footer = "A   Select       B   Cancel       Steam can expose your desktop."
 	case pairing:
 		v.heading = "Pair with Steam"
 		v.pin = a.pin
@@ -320,7 +347,7 @@ func (a *app) ui(p pad) view {
 			v.subtitle = "Keep holding both buttons to leave the stream."
 			v.progress = int(time.Since(a.holding) / time.Millisecond)
 		}
-		v.footer = "Hold Select + Start to exit. B cancels before playback."
+		v.footer = "Hold Select + Start or four buttons to exit. B cancels while connecting."
 	case problem:
 		v.heading = "Remote Play"
 		v.subtitle = a.reason
@@ -329,7 +356,7 @@ func (a *app) ui(p pad) view {
 	}
 	return v
 }
-func (a *app) action(pressed, raw uint16) bool {
+func (a *app) action(pressed uint16, raw uint32) bool {
 	if a.page == buttons {
 		a.mapButton(raw)
 		return false
@@ -386,13 +413,15 @@ func (a *app) action(pressed, raw uint16) bool {
 			} else if c, e := newNative(); e != nil {
 				a.reason = e.Error()
 			} else {
-				// Standard 20 ms Opus silence frame.
-				decoded := len(c.decodeAudio([]byte{0xf8, 0xff, 0xfe}))
+				a.reason = codecCheck(c, func(f *frame) bool {
+					if !a.screen.present(f) {
+						return false
+					}
+					time.Sleep(500 * time.Millisecond)
+					return true
+				})
 				c.close()
-				a.reason = "H.264 initialized. Opus silence decoded offline."
-				if decoded != 1920 {
-					a.reason = "Opus test failed. Check library compatibility."
-				}
+				a.screen.clearVideo()
 			}
 		}
 		return false
@@ -423,6 +452,9 @@ func (a *app) action(pressed, raw uint16) bool {
 		case 3:
 			if pressed&okButton != 0 {
 				a.draft = a.config
+				if a.screen.joy == 0 {
+					a.draft.Buttons = defaults().Buttons
+				}
 				a.step = 0
 				a.set(buttons)
 			}
@@ -440,11 +472,17 @@ func (a *app) action(pressed, raw uint16) bool {
 		return false
 	}
 	switch a.page {
+	case trust:
+		if a.selected == 1 {
+			a.beginPair()
+		} else {
+			a.set(home)
+		}
 	case home:
 		switch a.selected {
 		case 0:
 			if a.d == nil {
-				a.beginPair()
+				a.set(trust)
 			} else {
 				a.search()
 			}
@@ -480,7 +518,8 @@ func (a *app) action(pressed, raw uint16) bool {
 func run(s *screen) {
 	a := &app{screen: s, board: artwork(), config: readPrefs(), ip: [4]byte{192, 168, 1, 2}}
 	defer func() { a.finish(true); a.d.forget() }()
-	var prev, prevRaw uint16
+	var prev uint16
+	var prevRaw uint32
 	released := false
 	var paint, repeat time.Time
 	// Hold three physical buttons at home to remap an unknown joystick.
@@ -492,7 +531,7 @@ func run(s *screen) {
 		}
 		p := a.config.apply(raw)
 		if !released {
-			if raw.buttons == 0 {
+			if raw.physical() == 0 {
 				released = true
 			}
 			p = pad{}
@@ -502,9 +541,9 @@ func run(s *screen) {
 			a.set(home)
 		}
 		edge := p.buttons &^ prev
-		rawEdge := raw.buttons &^ prevRaw
+		rawEdge := raw.physical() &^ prevRaw
 		prev = p.buttons
-		prevRaw = raw.buttons
+		prevRaw = raw.physical()
 		if a.page != playing && p.axes[1] > 20000 {
 			p.buttons |= down
 		} else if a.page != playing && p.axes[1] < -20000 {
@@ -523,12 +562,15 @@ func run(s *screen) {
 		} else {
 			repeat = time.Time{}
 		}
-		if a.page == home && bits.OnesCount16(raw.buttons) >= 3 {
+		if a.page == home && countPhysical(raw.physical()) >= 3 {
 			if combo.IsZero() {
 				combo = time.Now()
 			}
 			if time.Since(combo) > 2*time.Second {
 				a.draft = a.config
+				if a.screen.joy == 0 {
+					a.draft.Buttons = defaults().Buttons
+				}
 				a.step = 0
 				a.set(buttons)
 			}
@@ -549,7 +591,7 @@ func run(s *screen) {
 		default:
 		}
 		if a.page == playing || a.page == buttons {
-			gp, held := suppress(p)
+			gp, held := a.escape.filter(p, raw.physical(), time.Now())
 			if held {
 				if a.holding.IsZero() {
 					a.holding = time.Now()
@@ -567,32 +609,37 @@ func run(s *screen) {
 				a.holding = time.Time{}
 			}
 			if a.page == playing {
-				// Keep local cancel and other input on the handheld until
-				// the user can actually see the PC they are controlling.
-				if !a.visible || !s.focused || a.pipe.locked.Load() {
-					gp = pad{}
-				}
-				a.pipe.pad.Store(&gp)
-				if z := a.pipe.rumble.Swap(nil); z != nil && s.gc != 0 && s.GameControllerRumble != nil {
-					s.GameControllerRumble(s.gc, z.low, z.high, z.duration)
-				}
-				if a.visible {
+				wasVisible := a.visible
+				a.pipe.pause(!s.focused || held || a.escape.blocked, s.interrupted, time.Now())
+				if wasVisible || held || a.escape.blocked {
 					edge = 0
 				}
-				if !held && !a.pipe.locked.Load() {
-					if pic := a.pipe.picture.Swap(nil); pic != nil {
+				if pic := a.pipe.picture.Swap(nil); pic != nil {
+					gen, ok := a.pipe.current()
+					if ok && gen == pic.generation && time.Since(pic.created) <= frameTimeout {
 						if !s.present(pic) {
 							a.finish(true)
 							a.fail(errors.New("Video texture unavailable"))
 							paint = time.Time{}
 							continue
 						}
-						a.visible = true
+						a.pipe.presented(pic, time.Now())
 					}
-					if a.visible {
-						time.Sleep(2 * time.Millisecond)
-						continue
-					}
+				}
+				if _, armed := a.pipe.controls(time.Now()); !armed && !neutral(p) {
+					gp = p
+				}
+				a.visible = a.pipe.sample(gp, time.Now())
+				if wasVisible && !a.visible {
+					paint = time.Time{}
+					s.clearVideo()
+				}
+				if z := a.pipe.rumble.Swap(nil); z != nil && a.visible && s.gc != 0 && s.GameControllerRumble != nil {
+					s.GameControllerRumble(s.gc, z.low, z.high, z.duration)
+				}
+				if a.visible {
+					time.Sleep(2 * time.Millisecond)
+					continue
 				}
 			}
 		}

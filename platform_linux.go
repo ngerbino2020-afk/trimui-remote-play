@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"github.com/ebitengine/purego"
+	"golang.org/x/sys/unix"
 	"image"
 	"os"
 	"reflect"
@@ -53,6 +54,7 @@ type api struct {
 	JoystickGetAttached       func(uintptr) int32
 	JoystickGetButton         func(uintptr, int32) byte
 	JoystickGetAxis           func(uintptr, int32) int16
+	JoystickNumHats           func(uintptr) int32
 	JoystickGetHat            func(uintptr, int32) byte
 	OpenAudioDevice           func(uintptr, int32, *spec, *spec, int32) uint32
 	CloseAudioDevice          func(uint32)
@@ -62,6 +64,9 @@ type api struct {
 	GetQueuedAudioSize        func(uint32) uint32
 }
 type screen struct {
+	interrupted bool
+	slept       time.Duration
+	haveBoot    bool
 	api
 	handle, win, renderer, ui, yuv, gc, joy uintptr
 	vw, vh                                  int
@@ -74,7 +79,7 @@ type screen struct {
 func openScreen() (*screen, error) {
 	s := &screen{focused: true}
 	var e error
-	for _, lib := range []string{"libSDL2-2.0.so.0", "libSDL2.so"} {
+	for _, lib := range []string{"/usr/trimui/lib/libSDL2-2.0.so.0", "/usr/trimui/lib/libSDL2.so"} {
 		s.handle, e = purego.Dlopen(lib, purego.RTLD_LOCAL|purego.RTLD_NOW)
 		if e == nil {
 			break
@@ -208,17 +213,35 @@ func (s *screen) controller() string {
 	return "Keyboard / no pad"
 }
 func (s *screen) sample() (pad, bool) {
+	s.interrupted = false
+	// CLOCK_MONOTONIC excludes suspend, CLOCK_BOOTTIME includes it.
+	var boot, mono unix.Timespec
+	if unix.ClockGettime(unix.CLOCK_BOOTTIME, &boot) == nil && unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono) == nil {
+		delta := time.Duration(boot.Nano() - mono.Nano())
+		s.interrupted = s.haveBoot && delta-s.slept > 100*time.Millisecond
+		s.haveBoot = true
+		s.slept = delta
+	}
 	var ev [8]uint64
 	for s.PollEvent(&ev) != 0 {
 		kind := uint32(ev[0])
+		switch kind {
+		case 0x103, 0x104:
+			s.interrupted = true
+			s.focused = false
+		case 0x106:
+			s.interrupted = true
+			s.focused = true
+		}
 		if kind == 0x100 {
 			return pad{}, true
 		}
 		if kind == 0x200 {
 			switch byte(ev[1] >> 32) {
-			case 12:
+			case 1, 9, 12:
 				s.focused = true
-			case 13:
+			case 2, 7, 13:
+				s.interrupted = true
 				s.focused = false
 			case 14:
 				return pad{}, true
@@ -226,6 +249,7 @@ func (s *screen) sample() (pad, bool) {
 		}
 	}
 	if s.gc != 0 && s.GameControllerGetAttached(s.gc) == 0 || s.joy != 0 && s.JoystickGetAttached(s.joy) == 0 {
+		s.interrupted = true
 		s.releasePad()
 	}
 	if s.gc == 0 && s.joy == 0 && time.Now().After(s.nextScan) {
@@ -261,11 +285,8 @@ func (s *screen) sample() (pad, bool) {
 				p.buttons |= 1 << i
 			}
 		}
-		hat := s.JoystickGetHat(s.joy, 0)
-		for i, mask := range []byte{1, 4, 8, 2} {
-			if hat&mask != 0 {
-				p.buttons |= 1 << (11 + i)
-			}
+		if s.JoystickNumHats(s.joy) > 0 {
+			p.applyHat(s.JoystickGetHat(s.joy, 0))
 		}
 		for i := range p.axes {
 			p.axes[i] = s.JoystickGetAxis(s.joy, int32(i))
@@ -288,9 +309,20 @@ func (s *screen) sample() (pad, bool) {
 }
 func main() {
 	runtime.LockOSThread()
+	if len(os.Args) == 2 && os.Args[1] == "--codec-worker" {
+		codecWorker()
+		return
+	}
 	s, err := openScreen()
 	if err != nil {
-		os.Exit(1)
+		switch err.Error() {
+		case "Display init failed", "Window failed":
+			os.Exit(21)
+		case "Renderer failed", "RGBA texture unavailable":
+			os.Exit(22)
+		default:
+			os.Exit(20)
+		}
 	}
 	defer s.close()
 	run(s)

@@ -1,6 +1,6 @@
 # Remote Play for the TrimUI Smart Pro
 
-**Personal preview 0.1 · original TG5040 · stock Linux**
+**Personal preview 0.2 · original TG5040 · stock Linux**
 
 [Build instructions](#build-and-verification) · [Device check](check.png) · [Settings](settings.png) · [Host selection](hosts.png)
 
@@ -12,9 +12,9 @@ This independent client targets Steam Remote Play on a trusted home network. Ste
 
 ### Readiness
 
-Static inspection of TrimUI's [TG5040 v1.1.1 image](https://github.com/trimui/firmware_smartpro/releases/tag/v1.1.1) found the requested loader, glibc 2.33 and all 39 SDL2 functions looked up by this client. The launcher environment and actual SD card can change which libraries load. The Windows tests use simulated messages and stubbed hardware.
+Static inspection of TrimUI's [TG5040 v1.1.1 image](https://github.com/trimui/firmware_smartpro/releases/tag/v1.1.1) found the requested loader, glibc 2.33 and all 40 SDL2 functions looked up by this client. The launcher now sets explicit stock library paths. Other firmware revisions and card mount permissions may differ. The Windows tests use simulated messages and stubbed hardware.
 
-Live play still needs work. A stalled picture can leave controls active, and the video and audio paths accept media without independent per-packet authentication. Restrict any future tests to trusted devices on an isolated network. Do not use a personal Steam account for this preview. The pairing section below describes the intended workflow for a later supervised trial.
+The client sends neutral controls on a stale picture, loss of focus, host lock or video stop. The user must release the controls after a fresh frame. This works in simulation. The direct UDP media path still lacks independent packet authentication. Use an isolated, trusted network for a future supervised trial and keep personal accounts out of early testing. See [security changes and remaining checks](VERIFICATION.md).
 
 ## Install and check the device
 
@@ -28,24 +28,38 @@ Live play still needs work. A stalled picture can leave controls active, and the
 | Buttons and sticks | The on-screen indicators follow your input. Verify Select and Start separately. |
 | A | A stereo test plays. Start at low volume. |
 | X | Colored bars appear for about one second through the video display path. |
-| Y | The app checks the codec files, initializes OpenH264 and decodes a silent Opus frame. This does not test actual H.264 decoding. |
+| Y | A separate decoder checks the library hashes, decodes Opus silence and two H.264 frames. Expect red, then blue, followed by a pass message. |
 | B | Return home. |
 
-If controls are swapped, open **Settings → Map controller buttons**. A shortcut from Home is to hold three buttons together for just over two seconds. Release them and tap one distinct physical button for each prompt. The raw joystick path also asks for L2, R2 and Menu. Wait 20 seconds without input to cancel. If you cannot navigate after saving, power off and remove only `Apps/RemotePlay/preferences.json` from the card to restore defaults.
+If controls are swapped, open **Settings → Map controller buttons**. A shortcut from Home is to hold three buttons together for just over two seconds. Release them and tap one distinct physical button for each prompt. The raw joystick path also asks for L2, R2 and Menu. Tap the newly mapped A button to skip each unavailable optional control. Wait 20 seconds without input to cancel. If you cannot navigate after saving, power off and remove only `Apps/RemotePlay/preferences.json` from the card to restore defaults.
+
+### If it closes immediately
+
+Power off before checking `Apps/RemotePlay/startup.txt`. The launcher writes a single fixed status on writable cards. A missing file can mean the launcher never ran or the card is read-only. A previous status can survive a failed launch.
+
+| Status | What to check |
+| --- | --- |
+| `integrity` | Verify the ZIP digest and recopy the entire app from a clean extraction. The stock checksum utility must be present. |
+| `permissions`, `loader` | Check the card format, executable permissions and model. Keep the original firmware and system libraries intact. |
+| `sdl`, `display`, `renderer` | Record the exact firmware and which step failed. |
+| `starting`, `interrupted` | Startup began or the process ended unexpectedly. Stop testing if this repeats. |
+| `closed` | The client returned normally. |
+
+If the decoder cannot start, the unprivileged worker may lack access to the app directory or its libraries. Do not give it root privileges. A normal return to the menu does not prove successful streaming.
 
 ## Planned live test after offline validation
 
 1. Put the handheld and PC on the same trusted home network. Pairing needs internet access and an accurate date and time on the TrimUI. Make sure Steam is running on the unlocked PC. Enable **Steam → Settings → Remote Play**. Close private windows first. [Valve explains how Remote Play can expose your desktop](https://help.steampowered.com/en/faqs/view/0689-74B8-92AC-10F2).
-2. Choose **Pair with Steam** on the handheld. Use **Pair Steam Link** under Remote Play on the PC to enter the four-digit PIN shown on the handheld. Keep it private. The app never needs your Steam password, Steam Guard code or account cookie.
-3. After pairing, choose **Find a PC**. Check the advertised machine name and IP address against your PC before pressing **A**. Discovery names can be misleading. If the PC is missing, try **Enter address manually**. Left and right select a number, up and down change it, and A connects. Only private IPv4 addresses are supported. Leave router port forwarding off.
+2. Choose **Pair with Steam** on the handheld. Review the network warning. The default selection returns home. Use **Pair Steam Link** under Remote Play on the PC to enter the four-digit PIN shown on the handheld. Keep it private. The app never needs your Steam password, Steam Guard code or account cookie.
+3. After pairing, choose **Find a PC**. Check the advertised machine name and IP address against your PC before pressing **A**. Discovery names can be misleading. If the PC is missing, try **Enter address manually**. Left and right select a number, up and down change it, and A connects. Only private IPv4 hosts on a directly connected subnet are supported. Leave router port forwarding off.
 4. Check for an approval prompt on that PC. Try the default **640 × 360 at 30 fps, 3 Mbps** first. Confirm the first picture, audio, both sticks, triggers and buttons. Only try 960 × 540 at 5 Mbps or 1280 × 720 at 8 Mbps if the first profile is stable. All profiles request 30 fps and use software decoding. These are requests, not measured performance.
-5. **Hold Select + Start for at least 1.2 seconds** to disconnect. Before the first picture, B also cancels. Check on the PC that streaming has stopped. You can choose the PC again until you exit the app. Exiting requires fresh pairing next time.
+5. **Hold Select + Start for at least 1.2 seconds** to disconnect. Holding four physical buttons for the same interval provides an emergency exit independent of the mapping. B also cancels while waiting for a picture. Check on the PC that streaming has stopped. You can choose the PC again until you exit the app. Exiting requires fresh pairing next time.
 
 ## Privacy, limitations and removal
 
 - The client contacts Steam after you choose to pair. It uses HTTPS and secure WebSockets for pairing, with certificate chain, hostname and time checks. A stale clock, an outdated CA bundle or a host that omits the required pairing proof can prevent pairing. Correct the clock first. There is no insecure fallback.
 - Pairing uses temporary credentials in process memory. **Forget pairing on handheld** drops local access. Steam can retain an authorization on the PC after you exit or forget it. Remove the matching device under Steam's Remote Play settings on the PC to revoke it. Repeated pairing can leave multiple entries.
-- Preferences contain video, audio, codec and controller settings. The launcher disables core dumps where supported and discards console output. The app has no packet capture, persistent diagnostic log, automatic connection or updater. If reporting a failure, share the step and redacted error text. Keep PINs, account details and screen contents private.
+- Preferences contain video, audio, codec and controller settings. The launcher disables core dumps where supported and discards console output. The app has no packet capture, automatic connection or updater. Only the latest launcher status is recorded. If reporting a failure, share the step and redacted error text. Keep PINs, account details and screen contents private.
 - Discovery uses UDP 27036. The stream uses the selected PC and its negotiated port. Media traffic does not have the same guarantees as the TLS pairing connection. Use a trusted LAN. Treat anyone with write access to the SD card as able to replace the app. File hashes help detect changes but cannot secure a compromised card.
 - To uninstall, exit, power down and remove only `Apps/RemotePlay` from the card. Revoke the PC authorization separately. The launcher makes no boot, firmware, CPU policy or wireless configuration changes.
 
@@ -64,11 +78,11 @@ Use Windows x64, PowerShell 7, `tar.exe` and Go 1.27.5. Run from this directory.
 Get-FileHash -Algorithm SHA256 ./dist/RemotePlay-TG5040-preview.zip
 ```
 
-The script verifies pinned inputs and Go modules, runs nine offline tests and the Windows preview renderer, vets both targets, cross-compiles the Linux ARM64 tests and client, packages an explicit file list, and compares each ZIP entry to its build output. The ARM tests are compiled only. `dist/remoteplay.debug` is a separate unstripped build for debugging. Keep it off the card. The ZIP includes `SHA256SUMS.txt` and dependency notices.
+The script verifies pinned inputs and Go modules, runs the offline tests and the Windows preview renderer, vets both targets, cross-compiles the Linux ARM64 tests and client, packages an explicit file list, and verifies every ZIP entry, Unix mode, ARM64 architecture, RELRO segment and non-executable stack. The launch script in the source tree is a template. Only the packaged launcher contains the correct executable digest. The ARM tests are compiled only. `dist/remoteplay.debug` is a separate unstripped build for debugging. Keep it off the card. The ZIP includes `SHA256SUMS.txt` and dependency notices.
 
 The offline tests cover simulated pairing and host negotiation, malformed data, replay and tamper rejection, packet ordering and rollover, video recovery, input, settings and worker shutdown. They use synthetic fixtures. A pass cannot establish compatibility with current Steam servers, stock SDL or the native decoders.
 
-The target needs an AArch64 Linux loader, compatible SDL2, glibc including the GLIBC_2.29 symbols used by this Opus build, libstdc++, libgcc and access to /proc/self/fd. The [TrimUI SDK](https://github.com/trimui/toolchain_sdk_smartpro/releases) and [firmware notes](https://github.com/trimui/firmware_smartpro/releases) inform the target. The exact stock runtime is still unverified. A launch that immediately returns to the stock menu can indicate a loader or SDL mismatch.
+The target needs an AArch64 Linux loader, compatible SDL2, glibc including the GLIBC_2.29 symbols used by this Opus build, libstdc++, libgcc and access to /proc/self/fd. The [TrimUI SDK](https://github.com/trimui/toolchain_sdk_smartpro/releases) and [firmware notes](https://github.com/trimui/firmware_smartpro/releases) inform the target. The runtime on an individual device is still unverified. A launch that immediately returns to the stock menu can indicate a loader or SDL mismatch.
 
 ## Source map and provenance
 
@@ -78,9 +92,11 @@ The target needs an AArch64 Linux loader, compatible SDL2, glibc including the G
 | [platform_linux.go](platform_linux.go), [pattern.go](pattern.go) | SDL2 bindings, input, display and offline media tests |
 | [pair.go](pair.go), [lan.go](lan.go) | Steam service access, temporary device authorization, discovery and host selection |
 | [wire.go](wire.go), [transport.go](transport.go), [control.go](control.go) | Message encoding, transport, session negotiation and gamepad data |
-| [media.go](media.go), [codecs_linux.go](codecs_linux.go) | Bounded audio and video queues, recovery and hash-checked native codec loading |
-| [client_test.go](client_test.go), [pipeline_test.go](pipeline_test.go) | Synthetic offline tests |
-| [build.ps1](build.ps1), [stock](stock) | Build, launcher, app entry and notices |
+| [media.go](media.go), [codecs_linux.go](codecs_linux.go), [worker_linux.go](worker_linux.go), [codecpipe.go](codecpipe.go) | Bounded audio and video queues, recovery and hash-checked native codec loading |
+| [safety.go](safety.go), [network.go](network.go) | Input interlocks, emergency exit and local subnet checks |
+| [selfcheck.go](selfcheck.go), [testdata](testdata) | Offline color and codec checks |
+| [client_test.go](client_test.go), [pipeline_test.go](pipeline_test.go), [network_test.go](network_test.go), [safety_test.go](safety_test.go), [ui_windows_test.go](ui_windows_test.go) | Synthetic offline tests |
+| [build.ps1](build.ps1), [packager](internal/packagezip), [stock](stock) | Build, launcher, app entry and notices |
 
 Static protocol observations informed this Go implementation. The reference project's source, build scripts and binaries were kept inert. Its [attribution](stock/licenses/REFERENCE.txt) is included. The upstream MIT notice applies to the cited project. No separate license has been selected for the new code.
 

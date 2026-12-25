@@ -63,7 +63,7 @@ func trustedCM(endpoint string) bool {
 	}
 	return strings.HasSuffix(host, ".steamserver.net") || strings.HasSuffix(host, ".steampowered.com") || strings.HasSuffix(host, ".steamcontent.com")
 }
-func openService(ctx context.Context) (*websocket.Conn, error) {
+func openService(ctx context.Context) (service, error) {
 	client, e := secureHTTP(time.Now())
 	if e != nil {
 		return nil, e
@@ -103,7 +103,7 @@ func openService(ctx context.Context) (*websocket.Conn, error) {
 	}
 	return nil, serviceError
 }
-func wsSend(ctx context.Context, ws *websocket.Conn, k int, p message) error {
+func wsSend(ctx context.Context, ws service, k int, p message) error {
 	send, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	if ws.Write(send, websocket.MessageBinary, message{}.b(k, p)) != nil {
@@ -111,7 +111,7 @@ func wsSend(ctx context.Context, ws *websocket.Conn, k int, p message) error {
 	}
 	return nil
 }
-func exchange(ctx context.Context, ws *websocket.Conn, k int, p message) (fields, error) {
+func exchange(ctx context.Context, ws service, k int, p message) (fields, error) {
 	timeout, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := wsSend(timeout, ws, k, p); err != nil {
@@ -213,10 +213,10 @@ type pairReply struct {
 	err  error
 }
 
-func pair(parent context.Context, display func(string)) (*device, error) {
+func pair(parent context.Context, network network, display func(string)) (*device, error) {
 	ctx, cancel := context.WithTimeout(parent, 11*time.Minute)
 	defer cancel()
-	ws, e := openService(ctx)
+	ws, e := network.service(ctx)
 	if e != nil {
 		return nil, e
 	}
@@ -244,7 +244,7 @@ func pair(parent context.Context, display func(string)) (*device, error) {
 	if e != nil {
 		return nil, e
 	}
-	conn, e := openLAN(true)
+	conn, e := network.listen(true)
 	if e != nil {
 		return nil, e
 	}
@@ -264,8 +264,8 @@ func pair(parent context.Context, display func(string)) (*device, error) {
 	go func() {
 		defer func() { stopped <- struct{}{} }()
 		for {
-			_, data, e := ws.Read(ctx)
-			if e != nil {
+			kind, data, e := ws.Read(ctx)
+			if e != nil || kind != websocket.MessageBinary {
 				notify(pairReply{err: serviceError})
 				return
 			}
@@ -289,7 +289,7 @@ func pair(parent context.Context, display func(string)) (*device, error) {
 			if e != nil {
 				return
 			}
-			if lanIP(src.Addr()) {
+			if lanIP(src.Addr()) && src.Port() != 0 {
 				notify(pairReply{data: buf[:n], from: src})
 			}
 		}
@@ -323,6 +323,10 @@ func pair(parent context.Context, display func(string)) (*device, error) {
 				if !r.from.IsValid() {
 					return nil, errors.New("Pairing denied or missing PC confirmation")
 				}
+				continue
+			}
+			if r.from.IsValid() && !network.local(r.from.Addr()) {
+				d.forget()
 				continue
 			}
 			ack := d.packet(14, message{}.n(1, 0))

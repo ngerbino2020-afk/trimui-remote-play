@@ -9,14 +9,24 @@ import (
 )
 
 type screen struct {
+	samples              []pad
+	paints               int
+	interrupted          bool
 	sound                uint32
 	focused              bool
 	gc, joy              uintptr
 	GameControllerRumble func(uintptr, uint16, uint16, uint32) int32
 }
 
-func (*screen) sample() (pad, bool) { return pad{}, true }
-func (*screen) show(*image.RGBA)    {}
+func (s *screen) sample() (pad, bool) {
+	if len(s.samples) == 0 {
+		return pad{}, true
+	}
+	p := s.samples[0]
+	s.samples = s.samples[1:]
+	return p, false
+}
+func (s *screen) show(*image.RGBA)  { s.paints++ }
 func (*screen) present(*frame) bool { return true }
 func (*screen) controller() string  { return "Demo controller" }
 func (*screen) clearVideo()         {}

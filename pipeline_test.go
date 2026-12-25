@@ -15,12 +15,13 @@ func (f *fakeMedia) play(p []int16)                   { f.audio.Store(int32(len(
 func (*fakeMedia) close()                             {}
 func TestWorkerShutdown(t *testing.T) {
 	p := newPipeline()
+	p.videoState(true, time.Now())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	f := new(fakeMedia)
 	join := p.workers(ctx, f, f)
-	p.queue(unit{time.Now().Add(-time.Second), []byte{1}, true})
-	p.queue(unit{time.Now(), []byte{2}, true})
+	p.queue(unit{time.Now().Add(-time.Second), []byte{1}, true, 1})
+	p.queue(unit{time.Now(), []byte{2}, true, 1})
 	p.enqueueAudio([]byte{3})
 	deadline := time.Now().Add(time.Second)
 	for (p.picture.Load() == nil || f.audio.Load() == 0) && time.Now().Before(deadline) {

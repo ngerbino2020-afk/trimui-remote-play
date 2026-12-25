@@ -20,8 +20,8 @@ type profile struct{ Width, Height, Kbps int }
 var profiles = []profile{{640, 360, 3000}, {960, 540, 5000}, {1280, 720, 8000}}
 var noNetwork = errors.New("Check Wi-Fi and enable Steam Remote Play")
 
-func lanIP(ip netip.Addr) bool { return ip.Is4() && ip.IsPrivate() && ip.As4()[3] != 255 }
-func openLAN(fixed bool) (*net.UDPConn, error) {
+func lanIP(ip netip.Addr) bool { return ip.Is4() && ip.IsPrivate() }
+func openLAN(fixed bool) (datagrams, error) {
 	if fixed {
 		c, e := net.ListenUDP("udp4", &net.UDPAddr{Port: steamPort})
 		if e == nil {
@@ -34,9 +34,9 @@ func openLAN(fixed bool) (*net.UDPConn, error) {
 	}
 	return c, nil
 }
-func broadcast(c *net.UDPConn, id, seq uint64) {
+func broadcast(c datagrams, id, seq uint64) {
 	data := envelope(id, 0, nil, message{}.n(1, seq))
-	c.WriteToUDP(data, &net.UDPAddr{IP: net.IPv4bcast, Port: steamPort})
+	c.WriteToUDPAddrPort(data, netip.MustParseAddrPort("255.255.255.255:27036"))
 }
 func label(b []byte) string {
 	var s strings.Builder
@@ -53,8 +53,8 @@ func label(b []byte) string {
 	}
 	return s.String()
 }
-func discover(ctx context.Context, d *device) ([]host, error) {
-	c, e := openLAN(false)
+func discover(ctx context.Context, network network, d *device) ([]host, error) {
+	c, e := network.listen(false)
 	if e != nil {
 		return nil, e
 	}
@@ -85,7 +85,7 @@ func discover(ctx context.Context, d *device) ([]host, error) {
 			continue
 		}
 		kind, f := unpack(buf[:n])
-		if kind != 1 {
+		if kind != 1 || !network.local(ip) {
 			continue
 		}
 		hosts = append(hosts, host{label(f.bytes(4)), ip})
@@ -101,7 +101,7 @@ type grant struct {
 }
 
 func streamRequest(d *device, p profile, id uint64) message {
-	return message{}.n(1, id).n(2, uint64(p.Width)).n(3, uint64(p.Height)).n(4, 2).s(5, "1.4.2.321").n(6, 1).b(7, wrap(d.key, idBytes(d.id))).n(9, 1).n(10, 1).n(11, 1).n(14, 1).n(14, 5).n(16, 1).n(17, 1).n(20, 2).n(21, 30).n(22, 1)
+	return message{}.n(1, id).n(2, uint64(p.Width)).n(3, uint64(p.Height)).n(4, 2).s(5, "1.4.2.321").n(6, 1).b(7, wrap(d.key, idBytes(d.id))).n(9, 1).n(10, 1).n(11, 1).n(14, 1).n(16, 1).n(17, 1).n(20, 2).n(21, 30).n(22, 1)
 }
 func refusal(result uint64) error {
 	reasons := []string{"", "Pair this handheld again", "Unlock the PC, then retry", "Steam could not start the stream", "The PC is busy", "A stream is already running", "Cancelled on the PC", "Check Steam streaming drivers", "Enable Remote Play in Steam", "Stop broadcasting on the PC", "Exit SteamVR on the PC", "The PC requires a PIN", "Transport unavailable", "PC is invisible"}
@@ -110,11 +110,14 @@ func refusal(result uint64) error {
 	}
 	return errors.New("Steam declined the stream")
 }
-func authorize(ctx context.Context, d *device, h host, p profile) (grant, error) {
+func authorize(ctx context.Context, network network, d *device, h host, p profile) (grant, error) {
 	if !lanIP(h.ip) || len(d.key) != 32 {
 		return grant{}, malformed
 	}
-	c, e := openLAN(true)
+	if !network.local(h.ip) {
+		return grant{}, errors.New("PC must be on your local subnet")
+	}
+	c, e := network.listen(true)
 	if e != nil {
 		return grant{}, e
 	}
@@ -159,13 +162,18 @@ func authorize(ctx context.Context, d *device, h host, p profile) (grant, error)
 			}
 			retry = stop
 		case 13:
-			retry = stop
+			if r.number(1, 0) == request {
+				retry = stop
+			}
 		case 6:
 			if r.number(1, 0) != request {
 				continue
 			}
 			if v := r.number(2, 99); v != 0 {
 				return grant{}, refusal(v)
+			}
+			if r.number(6, 1) != 1 || len(r.bytes(7)) > 0 {
+				return grant{}, errors.New("Only direct UDP streaming is supported")
 			}
 			port := r.number(3, 0)
 			if port < 1024 || port > 65535 || len(r.bytes(4)) > 256 {
